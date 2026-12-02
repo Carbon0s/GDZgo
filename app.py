@@ -62,6 +62,11 @@ def fmt_msk(epoch_ms: int | None) -> str:
     return dt.strftime("%d.%m.%Y %H:%M:%S МСК")
 
 
+def now_msk_alert_str() -> str:
+    dt = datetime.fromtimestamp(time.time(), tz=MSK_TZ)
+    return dt.strftime("%d.%m.%Y в %H:%M:%S МСК")
+
+
 def db_connect() -> psycopg.Connection:
     return psycopg.connect(
         DATABASE_URL,
@@ -86,6 +91,34 @@ def hash_password(password: str, salt_hex: str | None = None) -> tuple[str, str]
 def verify_password(password: str, salt_hex: str, expected_hash_hex: str) -> bool:
     _, calc = hash_password(password, salt_hex)
     return hmac.compare_digest(calc, expected_hash_hex)
+
+
+def hash_gdz_password_pbkdf2(password: str) -> str:
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120_000)
+    return f"pbkdf2_sha256${salt.hex()}${dk.hex()}"
+
+
+def verify_gdz_password(password: str, stored_hash: str) -> bool:
+    clean = (stored_hash or "").strip()
+    if not clean:
+        return False
+    if clean.startswith("pbkdf2_sha256$"):
+        parts = clean.split("$")
+        if len(parts) != 3:
+            return False
+        try:
+            salt = bytes.fromhex(parts[1])
+            expected = parts[2].lower()
+            dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120_000).hex()
+            return hmac.compare_digest(dk, expected)
+        except Exception:
+            return False
+    if clean.startswith("sha256$"):
+        expected = clean[7:].lower()
+        calc = hashlib.sha256(password.encode("utf-8")).hexdigest().lower()
+        return hmac.compare_digest(calc, expected)
+    return hmac.compare_digest(clean, password)
 
 
 def hash_token(token: str) -> str:
@@ -127,6 +160,12 @@ def init_bot_tables() -> None:
                 ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS linked_gdz_login VARCHAR(120) DEFAULT '';
                 ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS first_seen_ms BIGINT NOT NULL DEFAULT 0;
                 ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS last_seen_ms BIGINT NOT NULL DEFAULT 0;
+                ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS gdz_user_id INT DEFAULT 0;
+                ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS gdz_login VARCHAR(120) DEFAULT '';
+                ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS tg_first_name VARCHAR(160) DEFAULT '';
+                ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS tg_last_name VARCHAR(160) DEFAULT '';
+                ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN DEFAULT FALSE;
+                ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
                 CREATE INDEX IF NOT EXISTS idx_bot_users_seen
                     ON banka_bot_users (last_seen_ms DESC);
 
@@ -181,6 +220,60 @@ def init_bot_tables() -> None:
                     failed_count INT DEFAULT 0,
                     created_ms BIGINT NOT NULL DEFAULT 0
                 );
+
+                CREATE TABLE IF NOT EXISTS banka_tg_auth_requests (
+                    req_uid SERIAL PRIMARY KEY,
+                    token VARCHAR(64) UNIQUE NOT NULL,
+                    code1 VARCHAR(12) NOT NULL,
+                    code2 VARCHAR(12) NOT NULL,
+                    mode VARCHAR(24) NOT NULL DEFAULT 'AUTO',
+                    pending_login VARCHAR(100) DEFAULT '',
+                    pending_pass VARCHAR(255) DEFAULT '',
+                    pending_first VARCHAR(100) DEFAULT '',
+                    pending_last VARCHAR(100) DEFAULT '',
+                    pending_class VARCHAR(50) DEFAULT '',
+                    device_model VARCHAR(160) DEFAULT '',
+                    source_app VARCHAR(24) DEFAULT 'APK',
+                    status_tag VARCHAR(24) NOT NULL DEFAULT 'PENDING',
+                    tg_user_id BIGINT DEFAULT 0,
+                    tg_username VARCHAR(120) DEFAULT '',
+                    gdz_user_id INT DEFAULT 0,
+                    gdz_login VARCHAR(100) DEFAULT '',
+                    created_ms BIGINT NOT NULL,
+                    resolved_at TIMESTAMP NULL,
+                    created_stamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                ALTER TABLE banka_tg_auth_requests ADD COLUMN IF NOT EXISTS device_model VARCHAR(160) DEFAULT '';
+                ALTER TABLE banka_tg_auth_requests ADD COLUMN IF NOT EXISTS source_app VARCHAR(24) DEFAULT 'APK';
+                ALTER TABLE banka_tg_auth_requests ADD COLUMN IF NOT EXISTS tg_user_id BIGINT DEFAULT 0;
+                ALTER TABLE banka_tg_auth_requests ADD COLUMN IF NOT EXISTS tg_username VARCHAR(120) DEFAULT '';
+                ALTER TABLE banka_tg_auth_requests ADD COLUMN IF NOT EXISTS gdz_user_id INT DEFAULT 0;
+                ALTER TABLE banka_tg_auth_requests ADD COLUMN IF NOT EXISTS gdz_login VARCHAR(100) DEFAULT '';
+                ALTER TABLE banka_tg_auth_requests ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMP NULL;
+
+                CREATE TABLE IF NOT EXISTS banka_tg_login_alerts (
+                    alert_uid SERIAL PRIMARY KEY,
+                    user_uid INT NOT NULL,
+                    tg_user_id BIGINT NOT NULL,
+                    user_login VARCHAR(100) DEFAULT '',
+                    event_kind VARCHAR(32) NOT NULL DEFAULT 'ВХОД',
+                    device_model VARCHAR(160) DEFAULT '',
+                    source_app VARCHAR(24) DEFAULT 'APK',
+                    event_time_msk VARCHAR(64) NOT NULL DEFAULT '',
+                    status_tag VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+                    created_stamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    sent_stamp TIMESTAMP NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_banka_tg_login_alerts_pending
+                    ON banka_tg_login_alerts (status_tag, alert_uid ASC);
+
+                DO $$
+                BEGIN
+                    IF to_regclass('banka_profiles_vault') IS NOT NULL THEN
+                        ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS tg_user_id BIGINT NULL;
+                        CREATE INDEX IF NOT EXISTS idx_banka_profiles_tg ON banka_profiles_vault (tg_user_id);
+                    END IF;
+                END $$;
                 """
             )
 
@@ -189,6 +282,7 @@ def upsert_bot_user(
     tg_user: types.User | None,
     linked_uid: int | None = None,
     linked_login: str | None = None,
+    bind_verified: bool = False,
 ) -> None:
     if tg_user is None:
         return
@@ -198,6 +292,8 @@ def upsert_bot_user(
     lname = (tg_user.last_name or "").strip()[:160]
     l_uid = int(linked_uid) if linked_uid and linked_uid > 0 else 0
     l_login = (linked_login or "").strip()[:120]
+    v_uid = l_uid if bind_verified and l_uid > 0 else 0
+    v_login = l_login if bind_verified and l_uid > 0 else ""
     try:
         with db_connect() as conn:
             with conn.cursor() as cur:
@@ -205,19 +301,167 @@ def upsert_bot_user(
                     """
                     INSERT INTO banka_bot_users (
                         tg_user_id, tg_username, first_name, last_name,
-                        linked_gdz_uid, linked_gdz_login, first_seen_ms, last_seen_ms
+                        tg_first_name, tg_last_name,
+                        linked_gdz_uid, linked_gdz_login,
+                        gdz_user_id, gdz_login,
+                        first_seen_ms, last_seen_ms, last_active_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                     ON CONFLICT (tg_user_id) DO UPDATE SET
                         tg_username = CASE WHEN EXCLUDED.tg_username <> '' THEN EXCLUDED.tg_username ELSE banka_bot_users.tg_username END,
                         first_name = CASE WHEN EXCLUDED.first_name <> '' THEN EXCLUDED.first_name ELSE banka_bot_users.first_name END,
                         last_name = CASE WHEN EXCLUDED.last_name <> '' THEN EXCLUDED.last_name ELSE banka_bot_users.last_name END,
+                        tg_first_name = CASE WHEN EXCLUDED.tg_first_name <> '' THEN EXCLUDED.tg_first_name ELSE banka_bot_users.tg_first_name END,
+                        tg_last_name = CASE WHEN EXCLUDED.tg_last_name <> '' THEN EXCLUDED.tg_last_name ELSE banka_bot_users.tg_last_name END,
                         linked_gdz_uid = CASE WHEN EXCLUDED.linked_gdz_uid > 0 THEN EXCLUDED.linked_gdz_uid ELSE banka_bot_users.linked_gdz_uid END,
                         linked_gdz_login = CASE WHEN EXCLUDED.linked_gdz_login <> '' THEN EXCLUDED.linked_gdz_login ELSE banka_bot_users.linked_gdz_login END,
-                        last_seen_ms = EXCLUDED.last_seen_ms;
+                        gdz_user_id = CASE WHEN EXCLUDED.gdz_user_id > 0 THEN EXCLUDED.gdz_user_id ELSE banka_bot_users.gdz_user_id END,
+                        gdz_login = CASE WHEN EXCLUDED.gdz_login <> '' THEN EXCLUDED.gdz_login ELSE banka_bot_users.gdz_login END,
+                        last_seen_ms = EXCLUDED.last_seen_ms,
+                        last_active_at = CURRENT_TIMESTAMP;
                     """,
-                    (tg_user.id, uname, fname, lname, l_uid, l_login, ts, ts),
+                    (tg_user.id, uname, fname, lname, fname, lname, l_uid, l_login, v_uid, v_login, ts, ts),
                 )
+    except Exception:
+        pass
+
+
+def random_guard_code(cur: psycopg.Cursor) -> str:
+    for _ in range(25):
+        code = str(100000 + secrets.randbelow(900000))
+        cur.execute("SELECT 1 FROM banka_profiles_vault WHERE guard_code = %s LIMIT 1;", (code,))
+        if cur.fetchone() is None:
+            return code
+    return str(100000 + secrets.randbelow(900000))
+
+
+def random_referral_code(cur: psycopg.Cursor) -> str:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    for _ in range(25):
+        code = "".join(secrets.choice(alphabet) for _ in range(7))
+        cur.execute("SELECT 1 FROM banka_profiles_vault WHERE referral_code = %s LIMIT 1;", (code,))
+        if cur.fetchone() is None:
+            return code
+    return "".join(secrets.choice(alphabet) for _ in range(7))
+
+
+def find_or_create_gdz_user_for_tg(cur: psycopg.Cursor, tg_user: types.User) -> tuple[dict[str, Any], bool]:
+    tg_uid = int(tg_user.id)
+    uname = (tg_user.username or "").strip().lstrip("@")
+    fname = (tg_user.first_name or "").strip() or "Ученик"
+    lname = (tg_user.last_name or "").strip() or "GDZgo"
+
+    cur.execute(
+        """
+        SELECT rec_uid, entry_tag, title_first, title_last,
+               COALESCE(ban_flag, FALSE) AS ban_flag,
+               COALESCE(vip_flag, FALSE) AS vip_flag,
+               COALESCE(vault_tokens, 0) AS vault_tokens
+        FROM banka_profiles_vault
+        WHERE tg_user_id = %s
+        ORDER BY rec_uid ASC
+        LIMIT 1;
+        """,
+        (tg_uid,),
+    )
+    existing = cur.fetchone()
+    if existing:
+        return existing, False
+
+    base_login = f"tg_{tg_uid}"
+    cur.execute(
+        """
+        SELECT rec_uid, entry_tag, title_first, title_last,
+               COALESCE(ban_flag, FALSE) AS ban_flag,
+               COALESCE(vip_flag, FALSE) AS vip_flag,
+               COALESCE(vault_tokens, 0) AS vault_tokens
+        FROM banka_profiles_vault
+        WHERE LOWER(entry_tag) = LOWER(%s)
+        LIMIT 1;
+        """,
+        (base_login,),
+    )
+    by_login = cur.fetchone()
+    if by_login:
+        cur.execute(
+            "UPDATE banka_profiles_vault SET tg_user_id = %s WHERE rec_uid = %s;",
+            (tg_uid, int(by_login["rec_uid"])),
+        )
+        return by_login, False
+
+    pwd_hash = hash_gdz_password_pbkdf2(secrets.token_hex(16))
+    gcode = random_guard_code(cur)
+    rcode = random_referral_code(cur)
+    cur.execute(
+        """
+        INSERT INTO banka_profiles_vault (
+            entry_tag, cipher_key, title_first, title_last, cohort_code, rank_badge,
+            vip_flag, vault_tokens, guard_code, referral_code, chat_username,
+            tg_user_id, online_flag, last_seen_at
+        )
+        VALUES (%s, %s, %s, %s, '9А', 'STUDENT', FALSE, 5, %s, %s, %s, %s, TRUE, CURRENT_TIMESTAMP)
+        RETURNING rec_uid, entry_tag, title_first, title_last,
+                  COALESCE(ban_flag, FALSE) AS ban_flag,
+                  COALESCE(vip_flag, FALSE) AS vip_flag,
+                  COALESCE(vault_tokens, 0) AS vault_tokens;
+        """,
+        (base_login, pwd_hash, fname[:80], lname[:80], gcode, rcode, uname[:60], tg_uid),
+    )
+    new_row = cur.fetchone()
+    if not new_row:
+        raise RuntimeError("Не удалось создать профиль GDZgo")
+    return new_row, True
+
+
+def queue_login_alert_in_tx(
+    cur: psycopg.Cursor,
+    user_uid: int,
+    user_login: str,
+    event_kind: str = "ВХОД",
+    device_model: str = "",
+    source_app: str = "APK",
+    tg_user_id: int | None = None,
+) -> None:
+    try:
+        resolved_tg = int(tg_user_id or 0)
+        if resolved_tg <= 0:
+            cur.execute(
+                """
+                SELECT COALESCE(
+                    NULLIF(p.tg_user_id, 0),
+                    (SELECT b.tg_user_id FROM banka_bot_users b
+                     WHERE COALESCE(NULLIF(b.gdz_user_id, 0), b.linked_gdz_uid, 0) = p.rec_uid
+                       AND COALESCE(b.is_blocked, FALSE) = FALSE
+                     ORDER BY b.last_seen_ms DESC LIMIT 1),
+                    0
+                ) AS resolved_tg
+                FROM banka_profiles_vault p
+                WHERE p.rec_uid = %s
+                LIMIT 1;
+                """,
+                (user_uid,),
+            )
+            row = cur.fetchone()
+            resolved_tg = int((row or {}).get("resolved_tg") or 0)
+        if resolved_tg <= 0:
+            return
+        cur.execute(
+            """
+            INSERT INTO banka_tg_login_alerts (
+                user_uid, tg_user_id, user_login, event_kind, device_model, source_app, event_time_msk, status_tag
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 'PENDING');
+            """,
+            (
+                int(user_uid),
+                resolved_tg,
+                (user_login or "")[:95],
+                (event_kind or "ВХОД")[:30],
+                (device_model or "Устройство")[:155],
+                (source_app or "APK")[:20],
+                now_msk_alert_str()[:60],
+            ),
+        )
     except Exception:
         pass
 
@@ -571,8 +815,10 @@ def get_linked_gdz_user(tg_user_id: int) -> dict[str, Any] | None:
                        COALESCE(u.vip_flag, FALSE) AS vip_flag,
                        COALESCE(u.vault_tokens, 0) AS vault_tokens
                 FROM banka_bot_users bu
-                JOIN banka_profiles_vault u ON u.rec_uid = bu.linked_gdz_uid
-                WHERE bu.tg_user_id = %s AND bu.linked_gdz_uid > 0
+                JOIN banka_profiles_vault u
+                  ON u.rec_uid = COALESCE(NULLIF(bu.linked_gdz_uid, 0), NULLIF(bu.gdz_user_id, 0), 0)
+                WHERE bu.tg_user_id = %s
+                  AND COALESCE(NULLIF(bu.linked_gdz_uid, 0), NULLIF(bu.gdz_user_id, 0), 0) > 0
                 LIMIT 1;
                 """,
                 (tg_user_id,),
@@ -621,6 +867,75 @@ def handle_start(message: types.Message) -> None:
     upsert_bot_user(message.from_user)
     parts = (message.text or "").strip().split(maxsplit=1)
     arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if arg.lower().startswith("tgauth_"):
+        tok = arg[7:].strip()
+        with db_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM banka_tg_auth_requests WHERE token = %s LIMIT 1;",
+                    (tok,),
+                )
+                req_row = cur.fetchone()
+                if req_row and str(req_row.get("status_tag") or "").upper() == "PENDING":
+                    created_ms = int(req_row.get("created_ms") or 0)
+                    if created_ms > 0 and (now_ms() - created_ms) > 600_000:
+                        cur.execute(
+                            "UPDATE banka_tg_auth_requests SET status_tag = 'EXPIRED' WHERE token = %s;",
+                            (tok,),
+                        )
+                        req_row["status_tag"] = "EXPIRED"
+
+        if not req_row:
+            bot.send_message(
+                message.chat.id,
+                "❌ Запрос на вход не найден или устарел.",
+                reply_markup=main_menu_markup(),
+            )
+            return
+        st_upper = str(req_row.get("status_tag") or "").upper()
+        if st_upper == "EXPIRED":
+            bot.send_message(
+                message.chat.id,
+                "⏰ Срок действия запроса истёк. Запросите вход в приложении заново.",
+                reply_markup=main_menu_markup(),
+            )
+            return
+        if st_upper != "PENDING":
+            bot.send_message(
+                message.chat.id,
+                f"ℹ️ Запрос уже обработан ({html.escape(st_upper)}).",
+                reply_markup=main_menu_markup(),
+            )
+            return
+
+        dev = html.escape(str(req_row.get("device_model") or "Устройство"))
+        src = html.escape(str(req_row.get("source_app") or "GDZgo"))
+        c1 = html.escape(str(req_row.get("code1") or ""))
+        c2 = html.escape(str(req_row.get("code2") or ""))
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        kb.add(
+            types.InlineKeyboardButton(
+                text=f"✅ Подтвердить вход ({c2})",
+                callback_data=f"tgauth_ok:{tok}",
+            ),
+            types.InlineKeyboardButton(
+                text="❌ Отклонить",
+                callback_data=f"tgauth_no:{tok}",
+            ),
+        )
+        bot.send_message(
+            message.chat.id,
+            (
+                "🔐 <b>Подтверждение входа в GDZgo</b>\n\n"
+                f"📱 Устройство: <b>{dev}</b> ({src})\n"
+                f"🔢 Код проверки (сверьте с экраном): <code>{c1}</code>\n\n"
+                "Если коды на экране и здесь совпадают и это вы, нажмите кнопку ниже:"
+            ),
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+        return
 
     if arg.lower().startswith("pay_"):
         code = arg[4:].strip().upper()
@@ -683,11 +998,83 @@ def handle_start(message: types.Message) -> None:
     linked_login = str(linked["entry_tag"]) if linked else ""
     bot.send_message(
         message.chat.id,
-        "⭐ <b>Официальный бот оплаты GDZgo</b>\n\n"
+        "⭐ <b>Официальный бот GDZgo</b>\n\n"
         "• Нажмите «Оплатить в Telegram Stars» в приложении GDZgo — и счёт откроется здесь автоматически.\n"
+        "• Входите/регистрируйтесь в APK и Mini App через Telegram по двум одинаковым кодам и получайте уведомления о входах.\n"
+        "• Чтобы привязать существующий аккаунт (для уведомлений о входах), отправьте: <code>/link логин пароль</code>\n"
         "• Либо оформляйте покупки прямо в этом боте через меню ниже.",
         parse_mode="HTML",
         reply_markup=main_menu_markup(linked_login),
+    )
+
+
+@bot.message_handler(commands=["link"])
+def handle_link_command(message: types.Message) -> None:
+    upsert_bot_user(message.from_user)
+    if not message.from_user:
+        return
+    parts = (message.text or "").strip().split(maxsplit=2)
+    if len(parts) < 3:
+        bot.send_message(
+            message.chat.id,
+            "Чтобы привязать существующий аккаунт GDZgo для уведомлений о входах, отправьте:\n"
+            "<code>/link ваш_логин ваш_пароль</code>",
+            parse_mode="HTML",
+        )
+        return
+    login_in = parts[1].strip().lstrip("@")
+    pass_in = parts[2].strip()
+    try:
+        bot.delete_message(message.chat.id, message.message_id)
+    except Exception:
+        pass
+
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT rec_uid, entry_tag, cipher_key, COALESCE(ban_flag, FALSE) AS ban_flag
+                FROM banka_profiles_vault
+                WHERE LOWER(entry_tag) = LOWER(%s)
+                LIMIT 1;
+                """,
+                (login_in,),
+            )
+            u_row = cur.fetchone()
+            if not u_row or not verify_gdz_password(pass_in, str(u_row.get("cipher_key") or "")):
+                bot.send_message(message.chat.id, "❌ Неверный логин или пароль аккаунта GDZgo.")
+                return
+            if u_row.get("ban_flag"):
+                bot.send_message(message.chat.id, "⛔ Этот аккаунт заблокирован в GDZgo.")
+                return
+            cur.execute(
+                "UPDATE banka_profiles_vault SET tg_user_id = %s WHERE rec_uid = %s;",
+                (message.from_user.id, int(u_row["rec_uid"])),
+            )
+            cur.execute(
+                """
+                UPDATE banka_bot_users
+                SET linked_gdz_uid = %s,
+                    linked_gdz_login = %s,
+                    gdz_user_id = %s,
+                    gdz_login = %s,
+                    last_active_at = CURRENT_TIMESTAMP
+                WHERE tg_user_id = %s;
+                """,
+                (
+                    int(u_row["rec_uid"]),
+                    str(u_row["entry_tag"]),
+                    int(u_row["rec_uid"]),
+                    str(u_row["entry_tag"]),
+                    message.from_user.id,
+                ),
+            )
+    bot.send_message(
+        message.chat.id,
+        f"✅ Аккаунт <code>@{html.escape(str(u_row['entry_tag']))}</code> привязан к этому Telegram!\n"
+        "Теперь при каждом входе или регистрации вы будете получать уведомление с временем (МСК) и моделью устройства.",
+        parse_mode="HTML",
+        reply_markup=main_menu_markup(str(u_row["entry_tag"])),
     )
 
 
@@ -696,6 +1083,127 @@ def handle_callback(call: types.CallbackQuery) -> None:
     upsert_bot_user(call.from_user)
     data = (call.data or "").strip()
     chat_id = call.message.chat.id if call.message else call.from_user.id
+
+    if data.startswith("tgauth_ok:"):
+        tok = data.split(":", 1)[1].strip()
+        tg_uid = int(call.from_user.id)
+        tg_uname = (call.from_user.username or "").strip().lstrip("@")[:120]
+        status_res = "not_found"
+        u_row: dict[str, Any] | None = None
+        try:
+            with db_connect() as conn:
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT * FROM banka_tg_auth_requests WHERE token = %s FOR UPDATE;",
+                            (tok,),
+                        )
+                        req_row = cur.fetchone()
+                        if not req_row:
+                            status_res = "not_found"
+                        elif str(req_row.get("status_tag") or "").upper() != "PENDING":
+                            status_res = "already"
+                        else:
+                            created_ms = int(req_row.get("created_ms") or 0)
+                            if created_ms > 0 and (now_ms() - created_ms) > 600_000:
+                                cur.execute(
+                                    "UPDATE banka_tg_auth_requests SET status_tag = 'EXPIRED' WHERE token = %s;",
+                                    (tok,),
+                                )
+                                status_res = "expired"
+                            else:
+                                u_row, is_new = find_or_create_gdz_user_for_tg(cur, call.from_user)
+                                u_uid = int(u_row["rec_uid"])
+                                u_login = str(u_row["entry_tag"])
+                                cur.execute(
+                                    """
+                                    UPDATE banka_tg_auth_requests
+                                    SET status_tag = 'CONFIRMED',
+                                        tg_user_id = %s,
+                                        tg_username = %s,
+                                        gdz_user_id = %s,
+                                        gdz_login = %s,
+                                        resolved_at = CURRENT_TIMESTAMP
+                                    WHERE token = %s;
+                                    """,
+                                    (tg_uid, tg_uname, u_uid, u_login, tok),
+                                )
+                                cur.execute(
+                                    """
+                                    UPDATE banka_bot_users
+                                    SET linked_gdz_uid = %s,
+                                        linked_gdz_login = %s,
+                                        gdz_user_id = %s,
+                                        gdz_login = %s,
+                                        last_active_at = CURRENT_TIMESTAMP
+                                    WHERE tg_user_id = %s;
+                                    """,
+                                    (u_uid, u_login, u_uid, u_login, tg_uid),
+                                )
+                                ev_kind = "РЕГИСТРАЦИЯ" if is_new else "ВХОД"
+                                queue_login_alert_in_tx(
+                                    cur,
+                                    u_uid,
+                                    u_login,
+                                    event_kind=ev_kind,
+                                    device_model=str(req_row.get("device_model") or "Устройство"),
+                                    source_app=str(req_row.get("source_app") or "APK"),
+                                    tg_user_id=tg_uid,
+                                )
+                                status_res = "ok"
+        except Exception as err:
+            print(f"tgauth_ok error: {err}")
+            bot.answer_callback_query(call.id, "Ошибка сервера при подтверждении", show_alert=True)
+            return
+
+        if status_res == "ok" and u_row:
+            bot.answer_callback_query(call.id, "✅ Вход подтверждён!")
+            if call.message:
+                try:
+                    bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
+                except Exception:
+                    pass
+            u_login_str = str(u_row.get("entry_tag") or "")
+            bot.send_message(
+                chat_id,
+                f"✅ <b>Вход в аккаунт <code>@{html.escape(u_login_str)}</code> подтверждён!</b>\n"
+                "Вернитесь в приложение GDZgo — авторизация завершится автоматически.",
+                parse_mode="HTML",
+                reply_markup=main_menu_markup(u_login_str),
+            )
+        elif status_res == "expired":
+            bot.answer_callback_query(call.id, "⏰ Срок действия запроса истёк", show_alert=True)
+        else:
+            bot.answer_callback_query(call.id, "Запрос уже обработан или не найден")
+        return
+
+    if data.startswith("tgauth_no:"):
+        tok = data.split(":", 1)[1].strip()
+        rejected = False
+        try:
+            with db_connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE banka_tg_auth_requests
+                        SET status_tag = 'CANCELLED',
+                            resolved_at = CURRENT_TIMESTAMP
+                        WHERE token = %s AND status_tag = 'PENDING'
+                        RETURNING token;
+                        """,
+                        (tok,),
+                    )
+                    rejected = cur.fetchone() is not None
+        except Exception:
+            rejected = False
+        bot.answer_callback_query(call.id, "Вход отклонён" if rejected else "Запрос не активен")
+        if rejected and call.message:
+            try:
+                bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
+            except Exception:
+                pass
+            bot.send_message(chat_id, "❌ <b>Запрос на вход в GDZgo отклонён.</b>", parse_mode="HTML")
+        return
 
     if data.startswith("cancel_order:"):
         try:
@@ -1268,6 +1776,70 @@ def cancelled_invoice_watcher() -> None:
         except Exception:
             pass
         time.sleep(2.0)
+
+
+def login_alerts_worker() -> None:
+    while True:
+        try:
+            pending: list[dict[str, Any]] = []
+            with db_connect() as conn:
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            SELECT alert_uid, user_uid, tg_user_id, user_login,
+                                   event_kind, device_model, source_app, event_time_msk
+                            FROM banka_tg_login_alerts
+                            WHERE status_tag = 'PENDING'
+                            ORDER BY alert_uid ASC
+                            LIMIT 15
+                            FOR UPDATE SKIP LOCKED;
+                            """
+                        )
+                        pending = cur.fetchall()
+                        if pending:
+                            ids = [int(r["alert_uid"]) for r in pending]
+                            cur.execute(
+                                "UPDATE banka_tg_login_alerts SET status_tag = 'SENDING' WHERE alert_uid = ANY(%s);",
+                                (ids,),
+                            )
+            for al in pending:
+                aid = int(al["alert_uid"])
+                tg_id = int(al["tg_user_id"])
+                u_login = html.escape(str(al.get("user_login") or ""))
+                ev = str(al.get("event_kind") or "ВХОД").upper()
+                dev = html.escape(str(al.get("device_model") or "Устройство"))
+                src = html.escape(str(al.get("source_app") or "GDZgo"))
+                t_msk = html.escape(str(al.get("event_time_msk") or now_msk_alert_str()))
+                title = (
+                    "🆕 <b>Регистрация в GDZgo</b>"
+                    if ("РЕГ" in ev or "REG" in ev)
+                    else "🔐 <b>Вход в аккаунт GDZgo</b>"
+                )
+                txt = (
+                    f"{title}\n\n"
+                    f"👤 Ник: <b>@{u_login}</b>\n"
+                    f"🕒 Время: <b>{t_msk}</b>\n"
+                    f"📱 Устройство: <b>{dev}</b> ({src})"
+                )
+                ok = False
+                try:
+                    bot.send_message(tg_id, txt, parse_mode="HTML")
+                    ok = True
+                except Exception as send_err:
+                    print(f"login_alerts_worker send failed (tg={tg_id}): {send_err}")
+                try:
+                    with db_connect() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "UPDATE banka_tg_login_alerts SET status_tag = %s, sent_stamp = CURRENT_TIMESTAMP WHERE alert_uid = %s;",
+                                ("SENT" if ok else "FAILED", aid),
+                            )
+                except Exception:
+                    pass
+        except Exception as err:
+            print(f"login_alerts_worker error: {err}")
+        time.sleep(2.5)
 
 
 # -----------------------------
@@ -2264,10 +2836,12 @@ class PortalHandler(BaseHTTPRequestHandler):
                             WHERE telegram_user_id > 0
                             GROUP BY telegram_user_id
                         )
-                        SELECT bu.tg_user_id, bu.tg_username, bu.first_name, bu.last_name,
+                        SELECT bu.tg_user_id, bu.tg_username,
+                               COALESCE(NULLIF(bu.first_name, ''), bu.tg_first_name, '') AS first_name,
+                               COALESCE(NULLIF(bu.last_name, ''), bu.tg_last_name, '') AS last_name,
                                bu.first_seen_ms, bu.last_seen_ms,
-                               COALESCE(NULLIF(bu.linked_gdz_uid, 0), oa.last_buyer_uid, 0) AS resolved_uid,
-                               COALESCE(NULLIF(bu.linked_gdz_login, ''), oa.last_buyer_login, '') AS fallback_login,
+                               COALESCE(NULLIF(bu.linked_gdz_uid, 0), NULLIF(bu.gdz_user_id, 0), oa.last_buyer_uid, 0) AS resolved_uid,
+                               COALESCE(NULLIF(bu.linked_gdz_login, ''), NULLIF(bu.gdz_login, ''), oa.last_buyer_login, '') AS fallback_login,
                                COALESCE(oa.spent_stars, 0) AS total_stars_spent,
                                COALESCE(oa.paid_cnt, 0) AS paid_orders_count,
                                p.entry_tag AS p_login,
@@ -2279,7 +2853,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                         FROM banka_bot_users bu
                         LEFT JOIN ord_agg oa ON oa.telegram_user_id = bu.tg_user_id
                         LEFT JOIN banka_profiles_vault p
-                               ON p.rec_uid = COALESCE(NULLIF(bu.linked_gdz_uid, 0), oa.last_buyer_uid, 0)
+                               ON p.rec_uid = COALESCE(NULLIF(bu.linked_gdz_uid, 0), NULLIF(bu.gdz_user_id, 0), oa.last_buyer_uid, 0)
                         ORDER BY bu.last_seen_ms DESC
                         LIMIT 500;
                         """
@@ -2321,9 +2895,12 @@ class PortalHandler(BaseHTTPRequestHandler):
                 return
             with db_connect() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("SELECT linked_gdz_uid FROM banka_bot_users WHERE tg_user_id = %s;", (tg_id,))
+                    cur.execute(
+                        "SELECT COALESCE(NULLIF(linked_gdz_uid, 0), NULLIF(gdz_user_id, 0), 0) AS resolved_uid FROM banka_bot_users WHERE tg_user_id = %s;",
+                        (tg_id,),
+                    )
                     bu = cur.fetchone()
-                    linked_uid = int(bu["linked_gdz_uid"]) if bu else 0
+                    linked_uid = int(bu["resolved_uid"]) if bu else 0
                     cur.execute(
                         """
                         SELECT o.order_uid, o.pay_code, o.buyer_uid, o.buyer_login,
@@ -2650,6 +3227,7 @@ def start_web_server() -> None:
 if __name__ == "__main__":
     init_bot_tables()
     threading.Thread(target=cancelled_invoice_watcher, daemon=True).start()
+    threading.Thread(target=login_alerts_worker, daemon=True).start()
     threading.Thread(target=start_web_server, daemon=True).start()
     while True:
         try:
