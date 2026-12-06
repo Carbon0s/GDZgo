@@ -305,6 +305,16 @@ def init_bot_tables() -> None:
                         ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS tg_user_id BIGINT NULL;
                         CREATE INDEX IF NOT EXISTS idx_banka_profiles_tg ON banka_profiles_vault (tg_user_id);
                     END IF;
+                    IF to_regclass('banka_system_config') IS NOT NULL THEN
+                        ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS tg_auth_disabled_apk BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS tg_auth_disabled_miniapp BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_coins_disabled_apk BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_coins_disabled_tg BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_gram_disabled_apk BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_gram_disabled_tg BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_stars_disabled_apk BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_stars_disabled_tg BOOLEAN DEFAULT FALSE;
+                    END IF;
                 END $$;
                 """
             )
@@ -391,7 +401,7 @@ def find_or_create_gdz_user_for_tg(cur: psycopg.Cursor, tg_user: types.User) -> 
                COALESCE(vault_tokens, 0) AS vault_tokens
         FROM banka_profiles_vault
         WHERE tg_user_id = %s
-        ORDER BY CASE WHEN LOWER(entry_tag) LIKE 'tg\\_%' THEN 1 ELSE 0 END ASC, rec_uid ASC
+        ORDER BY CASE WHEN LEFT(LOWER(entry_tag), 3) = 'tg_' THEN 1 ELSE 0 END ASC, rec_uid ASC
         LIMIT 1;
         """,
         (tg_uid,),
@@ -526,6 +536,43 @@ def get_runtime_pricing() -> dict[str, Any]:
         "coins_per_star": rate,
         "discount_pct": disc,
     }
+
+
+def get_feature_flags(cur: psycopg.Cursor | None = None) -> dict[str, bool]:
+    defaults = {
+        "tg_auth_disabled_apk": False,
+        "tg_auth_disabled_miniapp": False,
+        "pay_coins_disabled_apk": False,
+        "pay_coins_disabled_tg": False,
+        "pay_gram_disabled_apk": False,
+        "pay_gram_disabled_tg": False,
+        "pay_stars_disabled_apk": False,
+        "pay_stars_disabled_tg": False,
+    }
+    sql = """
+        SELECT COALESCE(tg_auth_disabled_apk, FALSE) AS tg_auth_disabled_apk,
+               COALESCE(tg_auth_disabled_miniapp, FALSE) AS tg_auth_disabled_miniapp,
+               COALESCE(pay_coins_disabled_apk, FALSE) AS pay_coins_disabled_apk,
+               COALESCE(pay_coins_disabled_tg, FALSE) AS pay_coins_disabled_tg,
+               COALESCE(pay_gram_disabled_apk, FALSE) AS pay_gram_disabled_apk,
+               COALESCE(pay_gram_disabled_tg, FALSE) AS pay_gram_disabled_tg,
+               COALESCE(pay_stars_disabled_apk, FALSE) AS pay_stars_disabled_apk,
+               COALESCE(pay_stars_disabled_tg, FALSE) AS pay_stars_disabled_tg
+        FROM banka_system_config
+        WHERE cfg_uid = 1;
+    """
+    try:
+        if cur is not None:
+            cur.execute(sql)
+            row = cur.fetchone() or {}
+        else:
+            with db_connect() as conn:
+                with conn.cursor() as c2:
+                    c2.execute(sql)
+                    row = c2.fetchone() or {}
+        return {k: bool(row.get(k)) for k in defaults}
+    except Exception:
+        return defaults
 
 
 def calc_discount_val(raw: float, discount_pct: int, floor_val: float = MIN_TEST_RUB) -> float:
@@ -690,6 +737,8 @@ def create_gram_order_for_tg_buyer(
             with conn.cursor() as cur:
                 cur.execute("SELECT * FROM banka_system_config WHERE cfg_uid = 1;")
                 cfg = cur.fetchone() or {}
+                if bool(cfg.get("pay_gram_disabled_tg")):
+                    return None, "Оплата через GRAM в Telegram отключена администратором"
                 is_sandbox = bool(cfg.get("payment_sandbox_flag"))
                 rate = float(cfg.get("gram_rub_rate") or DEFAULT_GRAM_RUB_RATE)
                 if rate <= 1e-8:
@@ -1161,6 +1210,18 @@ def sandbox_pay_gram_order(order_uid: int, expected_buyer_uid: int | None = None
 
 
 def send_gram_shop_categories(chat_id: int, gdz_user: dict[str, Any]) -> None:
+    flags = get_feature_flags()
+    if flags["pay_gram_disabled_tg"]:
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        if not flags["pay_stars_disabled_tg"]:
+            kb.add(types.InlineKeyboardButton(text="⬅️ Назад к Stars ⭐", callback_data="shop:menu"))
+        bot.send_message(
+            chat_id,
+            "⛔ <b>Оплата через GRAM в Telegram отключена администратором.</b>",
+            parse_mode="HTML",
+            reply_markup=kb if not flags["pay_stars_disabled_tg"] else None,
+        )
+        return
     gp = get_runtime_gram_pricing()
     disc_note = f" (скидка -{gp['discount_pct']}%)" if gp["discount_pct"] > 0 else ""
     sbx_note = "\n🧪 <b>Включён режим Sandbox (тестовая оплата)</b>" if gp["is_sandbox"] else ""
@@ -1458,6 +1519,8 @@ def create_order_for_tg_buyer(
     ts = now_ms()
     with db_connect() as conn:
         with conn.cursor() as cur:
+            if get_feature_flags(cur)["pay_stars_disabled_tg"]:
+                raise RuntimeError("Оплата через Telegram Stars в Telegram отключена администратором")
             cur.execute(
                 """
                 UPDATE banka_stars_orders
@@ -1576,6 +1639,21 @@ def get_linked_gdz_user(tg_user_id: int) -> dict[str, Any] | None:
 
 
 def send_shop_categories(chat_id: int, gdz_user: dict[str, Any]) -> None:
+    flags = get_feature_flags()
+    stars_off = flags["pay_stars_disabled_tg"]
+    gram_off = flags["pay_gram_disabled_tg"]
+    if stars_off and gram_off:
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        kb.add(types.InlineKeyboardButton(text="🔄 Сменить аккаунт", callback_data="shop:link"))
+        bot.send_message(
+            chat_id,
+            f"🛍 <b>Магазин GDZgo</b>\n"
+            f"Аккаунт: <code>@{html.escape(str(gdz_user['entry_tag']))}</code>\n\n"
+            f"⛔ <b>Оплата через Telegram (Stars и GRAM) сейчас отключена администратором.</b>",
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+        return
     pricing = get_runtime_pricing()
     rate = pricing["coins_per_star"]
     disc_note = f" (скидка -{pricing['discount_pct']}%)" if pricing["discount_pct"] > 0 else ""
@@ -1583,30 +1661,36 @@ def send_shop_categories(chat_id: int, gdz_user: dict[str, Any]) -> None:
         f"🛍 <b>Магазин GDZgo</b>\n"
         f"Аккаунт: <code>@{html.escape(str(gdz_user['entry_tag']))}</code>\n"
         f"Баланс монет: <b>{int(gdz_user['vault_tokens'])}</b>\n\n"
-        f"Выберите товар для мгновенной оплаты в Telegram Stars{disc_note}:"
+        f"Выберите способ оплаты{disc_note}:"
     )
     kb = types.InlineKeyboardMarkup(row_width=1)
+    if not stars_off:
+        kb.add(
+            types.InlineKeyboardButton(
+                text=f"👑 Premium 10 дней — ⭐ {pricing['stars_10d']}",
+                callback_data="buy:prem10",
+            ),
+            types.InlineKeyboardButton(
+                text=f"👑 Premium 30 дней — ⭐ {pricing['stars_30d']}",
+                callback_data="buy:prem30",
+            ),
+            types.InlineKeyboardButton(
+                text=f"🪙 Купить монеты (1⭐ ≈ {rate:g} монет)",
+                callback_data="shop:coins",
+            ),
+            types.InlineKeyboardButton(
+                text="🎨 Фоны профиля за ⭐",
+                callback_data="shop:bgs",
+            ),
+        )
+    if not gram_off:
+        kb.add(
+            types.InlineKeyboardButton(
+                text="💎 Оплата GRAM (Gram Wallet / @wallet)",
+                callback_data="shop:gram",
+            )
+        )
     kb.add(
-        types.InlineKeyboardButton(
-            text=f"👑 Premium 10 дней — ⭐ {pricing['stars_10d']}",
-            callback_data="buy:prem10",
-        ),
-        types.InlineKeyboardButton(
-            text=f"👑 Premium 30 дней — ⭐ {pricing['stars_30d']}",
-            callback_data="buy:prem30",
-        ),
-        types.InlineKeyboardButton(
-            text=f"🪙 Купить монеты (1⭐ ≈ {rate:g} монет)",
-            callback_data="shop:coins",
-        ),
-        types.InlineKeyboardButton(
-            text="🎨 Фоны профиля за ⭐",
-            callback_data="shop:bgs",
-        ),
-        types.InlineKeyboardButton(
-            text="💎 Оплата GRAM (Gram Wallet / @wallet)",
-            callback_data="shop:gram",
-        ),
         types.InlineKeyboardButton(
             text="🔄 Сменить аккаунт",
             callback_data="shop:link",
@@ -1710,6 +1794,15 @@ def handle_start(message: types.Message) -> None:
             return
 
         req_mode = str(req_row.get("mode") or "AUTO").upper()
+        src_up = str(req_row.get("source_app") or "").strip().upper()
+        flags = get_feature_flags()
+        if req_mode != "BIND" and ((src_up == "APK" and flags["tg_auth_disabled_apk"]) or (src_up != "APK" and flags["tg_auth_disabled_miniapp"])):
+            bot.send_message(
+                message.chat.id,
+                "⛔ Вход и регистрация через Telegram для этой платформы временно отключены администратором.",
+                reply_markup=main_menu_markup(),
+            )
+            return
         expected_tg = int(req_row.get("tg_user_id") or 0)
         caller_tg = int(message.from_user.id) if message.from_user else 0
         if req_mode == "LOGIN_PINNED" and expected_tg > 0 and caller_tg != expected_tg:
@@ -1733,6 +1826,14 @@ def handle_start(message: types.Message) -> None:
         return
 
     if arg.lower().startswith("pay_"):
+        flags = get_feature_flags()
+        if flags["pay_stars_disabled_apk"] and flags["pay_stars_disabled_tg"]:
+            bot.send_message(
+                message.chat.id,
+                "⛔ Оплата через Telegram Stars отключена администратором.",
+                reply_markup=main_menu_markup(),
+            )
+            return
         code = arg[4:].strip().upper()
         with db_connect() as conn:
             with conn.cursor() as cur:
@@ -1952,12 +2053,16 @@ def handle_callback(call: types.CallbackQuery) -> None:
                         else:
                             req_mode = str(req_row.get("mode") or "AUTO").upper()
                             created_ms = int(req_row.get("created_ms") or 0)
+                            src_up = str(req_row.get("source_app") or "").strip().upper()
+                            flags_tx = get_feature_flags(cur) if req_mode != "BIND" else {}
                             if created_ms > 0 and (now_ms() - created_ms) > 600_000:
                                 cur.execute(
                                     "UPDATE banka_tg_auth_requests SET status_tag = 'EXPIRED' WHERE token = %s;",
                                     (tok,),
                                 )
                                 status_res = "expired"
+                            elif req_mode != "BIND" and ((src_up == "APK" and flags_tx.get("tg_auth_disabled_apk")) or (src_up != "APK" and flags_tx.get("tg_auth_disabled_miniapp"))):
+                                status_res = "auth_disabled"
                             elif req_mode == "BIND":
                                 target_uid = int(req_row.get("gdz_user_id") or 0)
                                 cur.execute(
@@ -2147,6 +2252,8 @@ def handle_callback(call: types.CallbackQuery) -> None:
                 parse_mode="HTML",
                 reply_markup=main_menu_markup(u_login_str),
             )
+        elif status_res == "auth_disabled":
+            bot.answer_callback_query(call.id, "⛔ Вход через Telegram отключён администратором", show_alert=True)
         elif status_res == "wrong_tg":
             bot.answer_callback_query(call.id, "⛔ Этот аккаунт закреплён за другим Telegram", show_alert=True)
         elif status_res == "expired":
@@ -2252,6 +2359,15 @@ def handle_callback(call: types.CallbackQuery) -> None:
         return
 
     pricing = get_runtime_pricing()
+    flags = get_feature_flags()
+    if data in ("buy:prem10", "buy:prem30", "shop:coins", "shop:coins_custom", "shop:bgs") or data.startswith(("buy:coins:", "buy:bg:")):
+        if flags["pay_stars_disabled_tg"]:
+            bot.answer_callback_query(call.id, "⛔ Оплата через Telegram Stars в Telegram отключена администратором", show_alert=True)
+            return
+    if data in ("shop:gram", "buy:gram:prem10", "buy:gram:prem30", "shop:gram_coins", "shop:gram_coins_custom", "shop:gram_bgs") or data.startswith(("buy:gram:coins:", "buy:gram:bg:")):
+        if flags["pay_gram_disabled_tg"]:
+            bot.answer_callback_query(call.id, "⛔ Оплата через GRAM в Telegram отключена администратором", show_alert=True)
+            return
 
     if data == "buy:prem10":
         bot.answer_callback_query(call.id)
@@ -2675,6 +2791,9 @@ def handle_text(message: types.Message) -> None:
         if not gdz_user:
             bot.send_message(message.chat.id, "Сначала привяжите аккаунт GDZgo через /start")
             return
+        if get_feature_flags()["pay_stars_disabled_tg"]:
+            bot.send_message(message.chat.id, "⛔ Оплата через Telegram Stars в Telegram отключена администратором.")
+            return
         pricing = get_runtime_pricing()
         coins = max(1, int(s_amt * pricing["coins_per_star"] + 0.5))
         order = create_order_for_tg_buyer(
@@ -2712,6 +2831,10 @@ def handle_text(message: types.Message) -> None:
     # Если человек просто ввёл 6-символьный pay_code текстом
     clean_code = text.upper()
     if len(clean_code) == 6 and clean_code.isalnum():
+        flags_c = get_feature_flags()
+        if flags_c["pay_stars_disabled_apk"] and flags_c["pay_stars_disabled_tg"]:
+            bot.send_message(message.chat.id, "⛔ Оплата через Telegram Stars отключена администратором.")
+            return
         with db_connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -2762,6 +2885,10 @@ def handle_pre_checkout(query: types.PreCheckoutQuery) -> None:
     try:
         with db_connect() as conn:
             with conn.cursor() as cur:
+                flags_p = get_feature_flags(cur)
+                if flags_p["pay_stars_disabled_apk"] and flags_p["pay_stars_disabled_tg"]:
+                    bot.answer_pre_checkout_query(query.id, ok=False, error_message="Оплата через Telegram Stars отключена администратором.")
+                    return
                 cur.execute(
                     """
                     SELECT order_uid, pay_code, stars_amount, status_tag
