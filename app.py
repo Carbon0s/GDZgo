@@ -1587,6 +1587,12 @@ def main_menu_markup(linked_login: str = "") -> types.InlineKeyboardMarkup:
             callback_data="shop:menu",
         )
     )
+    kb.add(
+        types.InlineKeyboardButton(
+            text="🔐 Ввести код для входа",
+            callback_data="tgauth:enter_code",
+        )
+    )
     acc_text = (
         f"🔄 Сменить аккаунт GDZgo (@{linked_login})"
         if linked_login
@@ -1636,6 +1642,295 @@ def get_linked_gdz_user(tg_user_id: int) -> dict[str, Any] | None:
                 (tg_user_id,),
             )
             return cur.fetchone()
+
+
+def get_bound_gdz_user_in_tx(cur: psycopg.Cursor, tg_user_id: int) -> dict[str, Any] | None:
+    if int(tg_user_id or 0) <= 0:
+        return None
+    cur.execute(
+        """
+        SELECT rec_uid, entry_tag, title_first, title_last,
+               COALESCE(tg_user_id, 0) AS tg_user_id,
+               COALESCE(ban_flag, FALSE) AS ban_flag,
+               COALESCE(vip_flag, FALSE) AS vip_flag,
+               COALESCE(vault_tokens, 0) AS vault_tokens
+        FROM banka_profiles_vault
+        WHERE tg_user_id = %s
+        ORDER BY CASE WHEN LEFT(LOWER(entry_tag), 3) = 'tg_' THEN 1 ELSE 0 END ASC, rec_uid ASC
+        LIMIT 1;
+        """,
+        (int(tg_user_id),),
+    )
+    return cur.fetchone()
+
+
+def get_bound_gdz_user(tg_user_id: int) -> dict[str, Any] | None:
+    if int(tg_user_id or 0) <= 0:
+        return None
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            return get_bound_gdz_user_in_tx(cur, tg_user_id)
+
+
+def tgauth_cancel_input_markup() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton(text="❌ Отмена", callback_data="tgauth:cancel_input"))
+    return kb
+
+
+def prompt_enter_auth_code(chat_id: int, tg_user_id: int) -> None:
+    bound_user = get_bound_gdz_user(tg_user_id)
+    if not bound_user:
+        with state_lock:
+            user_states.pop(tg_user_id, None)
+        bot.send_message(
+            chat_id,
+            "🔗 <b>К вашему Telegram ещё не привязан аккаунт GDZgo.</b>\n\n"
+            "Сначала закрепите аккаунт через <code>/link ваш_логин ваш_пароль</code> "
+            "или в приложении GDZgo (Настройки → «Закрепить Telegram»), "
+            "после чего вы сможете входить по 6-значному коду.",
+            parse_mode="HTML",
+            reply_markup=main_menu_markup(),
+        )
+        return
+    if bound_user.get("ban_flag"):
+        with state_lock:
+            user_states.pop(tg_user_id, None)
+        bot.send_message(
+            chat_id,
+            "⛔ Закреплённый аккаунт GDZgo заблокирован.",
+            reply_markup=main_menu_markup(),
+        )
+        return
+    with state_lock:
+        user_states[tg_user_id] = {"step": "WAIT_TG_AUTH_CODE"}
+    login_str = html.escape(str(bound_user.get("entry_tag") or ""))
+    bot.send_message(
+        chat_id,
+        f"🔐 <b>Вход в аккаунт по коду</b>\n\n"
+        f"Закреплённый аккаунт: <code>@{login_str}</code>\n"
+        f"Откройте вход через Telegram в приложении GDZgo на телефоне или другом устройстве и введите <b>6-значный код</b> с экрана:",
+        parse_mode="HTML",
+        reply_markup=tgauth_cancel_input_markup(),
+    )
+
+
+def confirm_tg_auth_request_in_tx(
+    tg_user: types.User,
+    *,
+    token: str = "",
+    code: str = "",
+    require_bound_for_auto: bool = False,
+) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
+    tg_uid = int(tg_user.id)
+    tg_uname = (tg_user.username or "").strip().lstrip("@")[:120]
+    clean_tok = token.strip()
+    clean_code = code.strip()
+    if not clean_tok and not clean_code:
+        return "not_found", None, None
+
+    with db_connect() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                if clean_tok:
+                    cur.execute(
+                        "SELECT * FROM banka_tg_auth_requests WHERE token = %s FOR UPDATE;",
+                        (clean_tok,),
+                    )
+                    req_row = cur.fetchone()
+                    if not req_row:
+                        return "not_found", None, None
+                    st_up = str(req_row.get("status_tag") or "").upper()
+                    if st_up == "EXPIRED":
+                        return "expired", None, req_row
+                    if st_up != "PENDING":
+                        return "already", None, req_row
+                else:
+                    cur.execute(
+                        """
+                        SELECT * FROM banka_tg_auth_requests
+                        WHERE status_tag = 'PENDING'
+                          AND (code1 = %s OR code2 = %s)
+                          AND (
+                              mode IN ('AUTO', 'LOGIN_PINNED')
+                              OR (mode = 'BIND' AND COALESCE(tg_user_id, 0) IN (0, %s))
+                          )
+                        ORDER BY CASE WHEN tg_user_id = %s THEN 0 ELSE 1 END, req_uid DESC
+                        LIMIT 1
+                        FOR UPDATE;
+                        """,
+                        (clean_code, clean_code, tg_uid, tg_uid),
+                    )
+                    req_row = cur.fetchone()
+                    if not req_row:
+                        cur.execute(
+                            """
+                            SELECT status_tag, created_ms, mode, device_model, source_app
+                            FROM banka_tg_auth_requests
+                            WHERE (code1 = %s OR code2 = %s)
+                            ORDER BY req_uid DESC
+                            LIMIT 1;
+                            """,
+                            (clean_code, clean_code),
+                        )
+                        prev = cur.fetchone()
+                        if prev:
+                            prev_st = str(prev.get("status_tag") or "").upper()
+                            prev_ms = int(prev.get("created_ms") or 0)
+                            if prev_st == "EXPIRED" or (prev_st == "PENDING" and prev_ms > 0 and (now_ms() - prev_ms) > 600_000):
+                                return "expired", None, prev
+                            if prev_st != "PENDING":
+                                return "already", None, prev
+                        return "not_found", None, None
+
+                tok = str(req_row["token"])
+                req_mode = str(req_row.get("mode") or "AUTO").upper()
+                created_ms = int(req_row.get("created_ms") or 0)
+                src_up = str(req_row.get("source_app") or "").strip().upper()
+                flags_tx = get_feature_flags(cur) if req_mode != "BIND" else {}
+                if created_ms > 0 and (now_ms() - created_ms) > 600_000:
+                    cur.execute(
+                        "UPDATE banka_tg_auth_requests SET status_tag = 'EXPIRED' WHERE token = %s;",
+                        (tok,),
+                    )
+                    return "expired", None, req_row
+                if req_mode != "BIND" and (
+                    (src_up == "APK" and flags_tx.get("tg_auth_disabled_apk"))
+                    or (src_up != "APK" and flags_tx.get("tg_auth_disabled_miniapp"))
+                ):
+                    return "auth_disabled", None, req_row
+
+                if req_mode == "BIND":
+                    target_uid = int(req_row.get("gdz_user_id") or 0)
+                    cur.execute(
+                        """
+                        SELECT rec_uid, entry_tag, title_first, title_last,
+                               COALESCE(ban_flag, FALSE) AS ban_flag,
+                               COALESCE(vip_flag, FALSE) AS vip_flag,
+                               COALESCE(vault_tokens, 0) AS vault_tokens
+                        FROM banka_profiles_vault
+                        WHERE rec_uid = %s
+                        FOR UPDATE;
+                        """,
+                        (target_uid,),
+                    )
+                    u_row = cur.fetchone()
+                    if not u_row:
+                        return "not_found", None, req_row
+                    if u_row.get("ban_flag"):
+                        return "banned", u_row, req_row
+                    u_uid = int(u_row["rec_uid"])
+                    u_login = str(u_row["entry_tag"])
+                    cur.execute(
+                        "UPDATE banka_profiles_vault SET tg_user_id = NULL WHERE tg_user_id = %s AND rec_uid <> %s;",
+                        (tg_uid, u_uid),
+                    )
+                    cur.execute(
+                        "UPDATE banka_profiles_vault SET tg_user_id = %s WHERE rec_uid = %s;",
+                        (tg_uid, u_uid),
+                    )
+                    cur.execute(
+                        """
+                        UPDATE banka_tg_auth_requests
+                        SET status_tag = 'CONFIRMED',
+                            tg_user_id = %s,
+                            tg_username = %s,
+                            gdz_user_id = %s,
+                            gdz_login = %s,
+                            push_sent = TRUE,
+                            resolved_at = CURRENT_TIMESTAMP
+                        WHERE token = %s;
+                        """,
+                        (tg_uid, tg_uname, u_uid, u_login, tok),
+                    )
+                    cur.execute(
+                        """
+                        UPDATE banka_bot_users
+                        SET linked_gdz_uid = %s,
+                            linked_gdz_login = %s,
+                            gdz_user_id = %s,
+                            gdz_login = %s,
+                            last_active_at = CURRENT_TIMESTAMP
+                        WHERE tg_user_id = %s;
+                        """,
+                        (u_uid, u_login, u_uid, u_login, tg_uid),
+                    )
+                    return "ok_bind", u_row, req_row
+
+                if req_mode == "LOGIN_PINNED":
+                    expected_tg = int(req_row.get("tg_user_id") or 0)
+                    target_uid = int(req_row.get("gdz_user_id") or 0)
+                    if expected_tg <= 0 or expected_tg != tg_uid:
+                        return "wrong_tg", None, req_row
+                    cur.execute(
+                        """
+                        SELECT rec_uid, entry_tag, title_first, title_last,
+                               COALESCE(tg_user_id, 0) AS tg_user_id,
+                               COALESCE(ban_flag, FALSE) AS ban_flag,
+                               COALESCE(vip_flag, FALSE) AS vip_flag,
+                               COALESCE(vault_tokens, 0) AS vault_tokens
+                        FROM banka_profiles_vault
+                        WHERE rec_uid = %s
+                        LIMIT 1;
+                        """,
+                        (target_uid,),
+                    )
+                    u_row = cur.fetchone()
+                    if not u_row or int(u_row.get("tg_user_id") or 0) != tg_uid:
+                        return "wrong_tg", None, req_row
+                    if u_row.get("ban_flag"):
+                        return "banned", u_row, req_row
+                    ev_kind = "ВХОД"
+                else:
+                    if require_bound_for_auto:
+                        u_row = get_bound_gdz_user_in_tx(cur, tg_uid)
+                        if not u_row:
+                            return "not_bound", None, req_row
+                        is_new = False
+                    else:
+                        u_row, is_new = find_or_create_gdz_user_for_tg(cur, tg_user)
+                    if u_row.get("ban_flag"):
+                        return "banned", u_row, req_row
+                    ev_kind = "РЕГИСТРАЦИЯ" if is_new else "ВХОД"
+
+                u_uid = int(u_row["rec_uid"])
+                u_login = str(u_row["entry_tag"])
+                cur.execute(
+                    """
+                    UPDATE banka_tg_auth_requests
+                    SET status_tag = 'CONFIRMED',
+                        tg_user_id = %s,
+                        tg_username = %s,
+                        gdz_user_id = %s,
+                        gdz_login = %s,
+                        push_sent = TRUE,
+                        resolved_at = CURRENT_TIMESTAMP
+                    WHERE token = %s;
+                    """,
+                    (tg_uid, tg_uname, u_uid, u_login, tok),
+                )
+                cur.execute(
+                    """
+                    UPDATE banka_bot_users
+                    SET linked_gdz_uid = %s,
+                        linked_gdz_login = %s,
+                        gdz_user_id = %s,
+                        gdz_login = %s,
+                        last_active_at = CURRENT_TIMESTAMP
+                    WHERE tg_user_id = %s;
+                    """,
+                    (u_uid, u_login, u_uid, u_login, tg_uid),
+                )
+                queue_login_alert_in_tx(
+                    cur,
+                    u_uid,
+                    u_login,
+                    event_kind=ev_kind,
+                    device_model=str(req_row.get("device_model") or "Устройство"),
+                    source_app=str(req_row.get("source_app") or "APK"),
+                    tg_user_id=tg_uid,
+                )
+                return "ok", u_row, req_row
 
 
 def send_shop_categories(chat_id: int, gdz_user: dict[str, Any]) -> None:
@@ -1749,6 +2044,9 @@ def send_tg_auth_prompt(chat_id: int, req_row: dict[str, Any]) -> bool:
 @bot.message_handler(commands=["start"])
 def handle_start(message: types.Message) -> None:
     upsert_bot_user(message.from_user)
+    if message.from_user:
+        with state_lock:
+            user_states.pop(message.from_user.id, None)
     parts = (message.text or "").strip().split(maxsplit=1)
     arg = parts[1].strip() if len(parts) > 1 else ""
 
@@ -1897,7 +2195,7 @@ def handle_start(message: types.Message) -> None:
         "⭐ <b>Официальный бот GDZgo</b>\n\n"
         "• Нажмите «Оплатить в Telegram Stars» в приложении GDZgo — и счёт откроется здесь автоматически.\n"
         "• Команда <code>/gram</code> открывает оплату в <b>GRAM</b> через <b>Gram Wallet</b> или внутренний <b>@wallet</b>.\n"
-        "• Закрепите аккаунт в Настройках или через <code>/link логин пароль</code>, чтобы входить без пароля по 1 кнопке и получать уведомления о входах.\n"
+        "• Закрепите аккаунт в Настройках или через <code>/link логин пароль</code>, чтобы входить без пароля по 1 кнопке, подтверждать вход с другого устройства по кнопке «🔐 Ввести код для входа» и получать уведомления о входах.\n"
         "• Чтобы открепить аккаунт от Telegram: <code>/unlink</code>\n"
         "• Либо оформляйте покупки прямо в этом боте через меню ниже.",
         parse_mode="HTML",
@@ -1905,11 +2203,21 @@ def handle_start(message: types.Message) -> None:
     )
 
 
+@bot.message_handler(commands=["code", "login"])
+def handle_code_command(message: types.Message) -> None:
+    upsert_bot_user(message.from_user)
+    if not message.from_user:
+        return
+    prompt_enter_auth_code(message.chat.id, message.from_user.id)
+
+
 @bot.message_handler(commands=["gram", "shop"])
 def handle_gram_shop_command(message: types.Message) -> None:
     upsert_bot_user(message.from_user)
     if not message.from_user:
         return
+    with state_lock:
+        user_states.pop(message.from_user.id, None)
     gdz_user = get_linked_gdz_user(message.from_user.id)
     if not gdz_user:
         with state_lock:
@@ -1934,6 +2242,8 @@ def handle_link_command(message: types.Message) -> None:
     upsert_bot_user(message.from_user)
     if not message.from_user:
         return
+    with state_lock:
+        user_states.pop(message.from_user.id, None)
     parts = (message.text or "").strip().split(maxsplit=2)
     if len(parts) < 3:
         bot.send_message(
@@ -2009,6 +2319,8 @@ def handle_unlink_command(message: types.Message) -> None:
     upsert_bot_user(message.from_user)
     if not message.from_user:
         return
+    with state_lock:
+        user_states.pop(message.from_user.id, None)
     tg_uid = int(message.from_user.id)
     with db_connect() as conn:
         with conn.cursor() as cur:
@@ -2030,193 +2342,36 @@ def handle_callback(call: types.CallbackQuery) -> None:
     data = (call.data or "").strip()
     chat_id = call.message.chat.id if call.message else call.from_user.id
 
+    if data == "tgauth:enter_code":
+        bot.answer_callback_query(call.id)
+        prompt_enter_auth_code(chat_id, call.from_user.id)
+        return
+
+    if data == "tgauth:cancel_input":
+        with state_lock:
+            user_states.pop(call.from_user.id, None)
+        bot.answer_callback_query(call.id, "Отменено")
+        if call.message:
+            try:
+                bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
+            except Exception:
+                pass
+        linked = get_linked_gdz_user(call.from_user.id)
+        bot.send_message(
+            chat_id,
+            "❌ Ввод кода для входа отменён.",
+            reply_markup=main_menu_markup(str(linked["entry_tag"]) if linked else ""),
+        )
+        return
+
     if data.startswith("tgauth_ok:"):
         tok = data.split(":", 1)[1].strip()
-        tg_uid = int(call.from_user.id)
-        tg_uname = (call.from_user.username or "").strip().lstrip("@")[:120]
-        status_res = "not_found"
-        req_mode = "AUTO"
-        u_row: dict[str, Any] | None = None
         try:
-            with db_connect() as conn:
-                with conn.transaction():
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            "SELECT * FROM banka_tg_auth_requests WHERE token = %s FOR UPDATE;",
-                            (tok,),
-                        )
-                        req_row = cur.fetchone()
-                        if not req_row:
-                            status_res = "not_found"
-                        elif str(req_row.get("status_tag") or "").upper() != "PENDING":
-                            status_res = "already"
-                        else:
-                            req_mode = str(req_row.get("mode") or "AUTO").upper()
-                            created_ms = int(req_row.get("created_ms") or 0)
-                            src_up = str(req_row.get("source_app") or "").strip().upper()
-                            flags_tx = get_feature_flags(cur) if req_mode != "BIND" else {}
-                            if created_ms > 0 and (now_ms() - created_ms) > 600_000:
-                                cur.execute(
-                                    "UPDATE banka_tg_auth_requests SET status_tag = 'EXPIRED' WHERE token = %s;",
-                                    (tok,),
-                                )
-                                status_res = "expired"
-                            elif req_mode != "BIND" and ((src_up == "APK" and flags_tx.get("tg_auth_disabled_apk")) or (src_up != "APK" and flags_tx.get("tg_auth_disabled_miniapp"))):
-                                status_res = "auth_disabled"
-                            elif req_mode == "BIND":
-                                target_uid = int(req_row.get("gdz_user_id") or 0)
-                                cur.execute(
-                                    """
-                                    SELECT rec_uid, entry_tag, title_first, title_last,
-                                           COALESCE(ban_flag, FALSE) AS ban_flag,
-                                           COALESCE(vip_flag, FALSE) AS vip_flag,
-                                           COALESCE(vault_tokens, 0) AS vault_tokens
-                                    FROM banka_profiles_vault
-                                    WHERE rec_uid = %s
-                                    FOR UPDATE;
-                                    """,
-                                    (target_uid,),
-                                )
-                                u_row = cur.fetchone()
-                                if not u_row:
-                                    status_res = "not_found"
-                                else:
-                                    u_uid = int(u_row["rec_uid"])
-                                    u_login = str(u_row["entry_tag"])
-                                    cur.execute(
-                                        "UPDATE banka_profiles_vault SET tg_user_id = NULL WHERE tg_user_id = %s AND rec_uid <> %s;",
-                                        (tg_uid, u_uid),
-                                    )
-                                    cur.execute(
-                                        "UPDATE banka_profiles_vault SET tg_user_id = %s WHERE rec_uid = %s;",
-                                        (tg_uid, u_uid),
-                                    )
-                                    cur.execute(
-                                        """
-                                        UPDATE banka_tg_auth_requests
-                                        SET status_tag = 'CONFIRMED',
-                                            tg_user_id = %s,
-                                            tg_username = %s,
-                                            gdz_user_id = %s,
-                                            gdz_login = %s,
-                                            resolved_at = CURRENT_TIMESTAMP
-                                        WHERE token = %s;
-                                        """,
-                                        (tg_uid, tg_uname, u_uid, u_login, tok),
-                                    )
-                                    cur.execute(
-                                        """
-                                        UPDATE banka_bot_users
-                                        SET linked_gdz_uid = %s,
-                                            linked_gdz_login = %s,
-                                            gdz_user_id = %s,
-                                            gdz_login = %s,
-                                            last_active_at = CURRENT_TIMESTAMP
-                                        WHERE tg_user_id = %s;
-                                        """,
-                                        (u_uid, u_login, u_uid, u_login, tg_uid),
-                                    )
-                                    status_res = "ok_bind"
-                            elif req_mode == "LOGIN_PINNED":
-                                expected_tg = int(req_row.get("tg_user_id") or 0)
-                                target_uid = int(req_row.get("gdz_user_id") or 0)
-                                if expected_tg <= 0 or expected_tg != tg_uid:
-                                    status_res = "wrong_tg"
-                                else:
-                                    cur.execute(
-                                        """
-                                        SELECT rec_uid, entry_tag, title_first, title_last,
-                                               COALESCE(tg_user_id, 0) AS tg_user_id,
-                                               COALESCE(ban_flag, FALSE) AS ban_flag,
-                                               COALESCE(vip_flag, FALSE) AS vip_flag,
-                                               COALESCE(vault_tokens, 0) AS vault_tokens
-                                        FROM banka_profiles_vault
-                                        WHERE rec_uid = %s
-                                        LIMIT 1;
-                                        """,
-                                        (target_uid,),
-                                    )
-                                    u_row = cur.fetchone()
-                                    if not u_row or int(u_row.get("tg_user_id") or 0) != tg_uid:
-                                        status_res = "wrong_tg"
-                                    else:
-                                        u_uid = int(u_row["rec_uid"])
-                                        u_login = str(u_row["entry_tag"])
-                                        cur.execute(
-                                            """
-                                            UPDATE banka_tg_auth_requests
-                                            SET status_tag = 'CONFIRMED',
-                                                tg_user_id = %s,
-                                                tg_username = %s,
-                                                gdz_user_id = %s,
-                                                gdz_login = %s,
-                                                resolved_at = CURRENT_TIMESTAMP
-                                            WHERE token = %s;
-                                            """,
-                                            (tg_uid, tg_uname, u_uid, u_login, tok),
-                                        )
-                                        cur.execute(
-                                            """
-                                            UPDATE banka_bot_users
-                                            SET linked_gdz_uid = %s,
-                                                linked_gdz_login = %s,
-                                                gdz_user_id = %s,
-                                                gdz_login = %s,
-                                                last_active_at = CURRENT_TIMESTAMP
-                                            WHERE tg_user_id = %s;
-                                            """,
-                                            (u_uid, u_login, u_uid, u_login, tg_uid),
-                                        )
-                                        queue_login_alert_in_tx(
-                                            cur,
-                                            u_uid,
-                                            u_login,
-                                            event_kind="ВХОД",
-                                            device_model=str(req_row.get("device_model") or "Устройство"),
-                                            source_app=str(req_row.get("source_app") or "APK"),
-                                            tg_user_id=tg_uid,
-                                        )
-                                        status_res = "ok"
-                            else:
-                                u_row, is_new = find_or_create_gdz_user_for_tg(cur, call.from_user)
-                                u_uid = int(u_row["rec_uid"])
-                                u_login = str(u_row["entry_tag"])
-                                cur.execute(
-                                    """
-                                    UPDATE banka_tg_auth_requests
-                                    SET status_tag = 'CONFIRMED',
-                                        tg_user_id = %s,
-                                        tg_username = %s,
-                                        gdz_user_id = %s,
-                                        gdz_login = %s,
-                                        resolved_at = CURRENT_TIMESTAMP
-                                    WHERE token = %s;
-                                    """,
-                                    (tg_uid, tg_uname, u_uid, u_login, tok),
-                                )
-                                cur.execute(
-                                    """
-                                    UPDATE banka_bot_users
-                                    SET linked_gdz_uid = %s,
-                                        linked_gdz_login = %s,
-                                        gdz_user_id = %s,
-                                        gdz_login = %s,
-                                        last_active_at = CURRENT_TIMESTAMP
-                                    WHERE tg_user_id = %s;
-                                    """,
-                                    (u_uid, u_login, u_uid, u_login, tg_uid),
-                                )
-                                ev_kind = "РЕГИСТРАЦИЯ" if is_new else "ВХОД"
-                                queue_login_alert_in_tx(
-                                    cur,
-                                    u_uid,
-                                    u_login,
-                                    event_kind=ev_kind,
-                                    device_model=str(req_row.get("device_model") or "Устройство"),
-                                    source_app=str(req_row.get("source_app") or "APK"),
-                                    tg_user_id=tg_uid,
-                                )
-                                status_res = "ok"
+            status_res, u_row, _ = confirm_tg_auth_request_in_tx(
+                call.from_user,
+                token=tok,
+                require_bound_for_auto=False,
+            )
         except Exception as err:
             print(f"tgauth_ok error: {err}")
             bot.answer_callback_query(call.id, "Ошибка сервера при подтверждении", show_alert=True)
@@ -2252,6 +2407,8 @@ def handle_callback(call: types.CallbackQuery) -> None:
                 parse_mode="HTML",
                 reply_markup=main_menu_markup(u_login_str),
             )
+        elif status_res == "banned":
+            bot.answer_callback_query(call.id, "⛔ Этот аккаунт GDZgo заблокирован", show_alert=True)
         elif status_res == "auth_disabled":
             bot.answer_callback_query(call.id, "⛔ Вход через Telegram отключён администратором", show_alert=True)
         elif status_res == "wrong_tg":
@@ -2752,6 +2909,114 @@ def handle_text(message: types.Message) -> None:
 
     with state_lock:
         st = user_states.get(uid)
+
+    if st and st.get("step") == "WAIT_TG_AUTH_CODE":
+        clean_digits = re.sub(r"[\s\-]+", "", text)
+        if clean_digits.lower() in ("отмена", "cancel", "/cancel"):
+            with state_lock:
+                user_states.pop(uid, None)
+            linked = get_linked_gdz_user(uid)
+            bot.send_message(
+                message.chat.id,
+                "❌ Ввод кода для входа отменён.",
+                reply_markup=main_menu_markup(str(linked["entry_tag"]) if linked else ""),
+            )
+            return
+        if not (clean_digits.isdigit() and len(clean_digits) == 6):
+            bot.send_message(
+                message.chat.id,
+                "Введите ровно <b>6 цифр</b> кода с экрана входа (например: <code>482910</code>) или нажмите «Отмена»:",
+                parse_mode="HTML",
+                reply_markup=tgauth_cancel_input_markup(),
+            )
+            return
+        try:
+            status_res, u_row, req_row = confirm_tg_auth_request_in_tx(
+                message.from_user,
+                code=clean_digits,
+                require_bound_for_auto=True,
+            )
+        except Exception as err:
+            print(f"WAIT_TG_AUTH_CODE error: {err}")
+            bot.send_message(
+                message.chat.id,
+                "❌ Ошибка сервера при проверке кода. Попробуйте ещё раз:",
+                reply_markup=tgauth_cancel_input_markup(),
+            )
+            return
+
+        if status_res in ("ok", "ok_bind") and u_row:
+            with state_lock:
+                user_states.pop(uid, None)
+            u_login_str = str(u_row.get("entry_tag") or "")
+            dev_str = html.escape(str((req_row or {}).get("device_model") or "Устройство"))
+            src_str = html.escape(str((req_row or {}).get("source_app") or "GDZgo"))
+            title_line = (
+                f"🔗 <b>Аккаунт <code>@{html.escape(u_login_str)}</code> закреплён за вашим Telegram!</b>"
+                if status_res == "ok_bind"
+                else f"✅ <b>Вход в аккаунт <code>@{html.escape(u_login_str)}</code> подтверждён!</b>"
+            )
+            bot.send_message(
+                message.chat.id,
+                f"{title_line}\n\n"
+                f"📱 Устройство: <b>{dev_str}</b> ({src_str})\n"
+                f"Теперь устройство автоматически войдёт в приложение GDZgo!",
+                parse_mode="HTML",
+                reply_markup=main_menu_markup(u_login_str),
+            )
+        elif status_res == "not_bound":
+            with state_lock:
+                user_states.pop(uid, None)
+            bot.send_message(
+                message.chat.id,
+                "🔗 <b>К вашему Telegram ещё не привязан аккаунт GDZgo.</b>\n"
+                "Сначала закрепите аккаунт через <code>/link ваш_логин ваш_пароль</code> или в Настройках приложения.",
+                parse_mode="HTML",
+                reply_markup=main_menu_markup(),
+            )
+        elif status_res == "banned":
+            with state_lock:
+                user_states.pop(uid, None)
+            bot.send_message(
+                message.chat.id,
+                "⛔ Этот аккаунт GDZgo заблокирован.",
+                reply_markup=main_menu_markup(),
+            )
+        elif status_res == "auth_disabled":
+            with state_lock:
+                user_states.pop(uid, None)
+            bot.send_message(
+                message.chat.id,
+                "⛔ Вход через Telegram для этой платформы временно отключён администратором.",
+                reply_markup=main_menu_markup(),
+            )
+        elif status_res == "wrong_tg":
+            bot.send_message(
+                message.chat.id,
+                "⛔ Этот код относится к аккаунту, закреплённому за другим Telegram-профилем. Проверьте код и попробуйте другой:",
+                reply_markup=tgauth_cancel_input_markup(),
+            )
+        elif status_res == "expired":
+            bot.send_message(
+                message.chat.id,
+                "⏰ Срок действия этого кода истёк. Запросите новый код в приложении и введите его сюда:",
+                reply_markup=tgauth_cancel_input_markup(),
+            )
+        elif status_res == "already":
+            bot.send_message(
+                message.chat.id,
+                "ℹ️ Этот код уже был использован или отменён. Запросите новый код в приложении и введите его сюда:",
+                reply_markup=tgauth_cancel_input_markup(),
+            )
+        else:
+            bot.send_message(
+                message.chat.id,
+                f"❌ Активный запрос с кодом <code>{html.escape(clean_digits)}</code> не найден. "
+                "Проверьте 6 цифр на экране приложения и введите снова:",
+                parse_mode="HTML",
+                reply_markup=tgauth_cancel_input_markup(),
+            )
+        return
 
     if st and st.get("step") == "WAIT_LOGIN":
         gdz_user = find_gdz_user_by_login(text)
