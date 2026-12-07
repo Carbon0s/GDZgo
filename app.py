@@ -325,8 +325,10 @@ def init_bot_tables() -> None:
 
                 CREATE TABLE IF NOT EXISTS banka_bot_notify_state (
                     state_key VARCHAR(64) PRIMARY KEY,
-                    last_id BIGINT NOT NULL DEFAULT 0
+                    last_id BIGINT NOT NULL DEFAULT 0,
+                    payload_json TEXT DEFAULT ''
                 );
+                ALTER TABLE banka_bot_notify_state ADD COLUMN IF NOT EXISTS payload_json TEXT DEFAULT '';
                 """
             )
 
@@ -2581,19 +2583,23 @@ def handle_callback(call: types.CallbackQuery) -> None:
                 callback_data="notif:toggle_chats",
             )
         )
-        if is_staff_support:
-            kb.add(
-                types.InlineKeyboardButton(
-                    text=f"{'🔔' if cur_supp else '🔕'} Жалобы (поддержка): {'Включены' if cur_supp else 'Отключены'}",
-                    callback_data="notif:toggle_support",
-                )
+        kb.add(
+            types.InlineKeyboardButton(
+                text=f"{'🔔' if cur_supp else '🔕'} {'Жалобы и статусы' if is_staff_support else 'Статус моих жалоб'}: {'Включены' if cur_supp else 'Отключены'}",
+                callback_data="notif:toggle_support",
             )
+        )
         kb.add(types.InlineKeyboardButton(text="⬅️ Главное меню", callback_data="shop:menu"))
+        supp_line = (
+            f"• Новые жалобы и статусы: <b>{'Включены' if cur_supp else 'Отключены'}</b>\n"
+            if is_staff_support
+            else f"• Статус ваших жалоб: <b>{'Включены' if cur_supp else 'Отключены'}</b>\n"
+        )
         msg_txt = (
             f"🔔 <b>Настройки уведомлений в Telegram</b>\n"
             f"Аккаунт: <code>@{html.escape(str(prof['entry_tag']))}</code>\n\n"
             f"• Чаты: <b>{'Включены' if cur_chats else 'Отключены'}</b>\n"
-            + (f"• Новые жалобы: <b>{'Включены' if cur_supp else 'Отключены'}</b>\n" if is_staff_support else "")
+            f"{supp_line}"
         )
         if call.message and data.startswith("notif:toggle_"):
             try:
@@ -3590,49 +3596,95 @@ def realtime_notifications_worker() -> None:
     while True:
         try:
             support_deliveries: list[tuple[int, int]] = []
+            author_status_deliveries: list[tuple[int, int, str]] = []
             chat_deliveries: list[tuple[int, str]] = []
             with db_connect() as conn:
                 with conn.transaction():
                     with conn.cursor() as cur:
                         cur.execute(
                             """
-                            SELECT state_key, last_id
+                            SELECT state_key, last_id, COALESCE(payload_json, '') AS payload_json
                             FROM banka_bot_notify_state
-                            WHERE state_key IN ('support_last_id', 'chat_last_id')
+                            WHERE state_key IN ('support_last_id', 'chat_last_id', 'author_ticket_statuses')
                             FOR UPDATE;
                             """
                         )
-                        state_rows = {str(r["state_key"]): int(r["last_id"] or 0) for r in cur.fetchall()}
+                        state_rows = {str(r["state_key"]): r for r in cur.fetchall()}
 
                         if "support_last_id" not in state_rows:
                             cur.execute("SELECT COALESCE(MAX(ticket_uid), 0) AS mx FROM banka_support_tickets;")
                             init_sup = int((cur.fetchone() or {}).get("mx") or 0)
                             cur.execute(
                                 """
-                                INSERT INTO banka_bot_notify_state (state_key, last_id)
-                                VALUES ('support_last_id', %s)
+                                INSERT INTO banka_bot_notify_state (state_key, last_id, payload_json)
+                                VALUES ('support_last_id', %s, '')
                                 ON CONFLICT (state_key) DO NOTHING;
                                 """,
                                 (init_sup,),
                             )
                             last_sup = init_sup
                         else:
-                            last_sup = state_rows["support_last_id"]
+                            last_sup = int(state_rows["support_last_id"]["last_id"] or 0)
 
                         if "chat_last_id" not in state_rows:
                             cur.execute("SELECT COALESCE(MAX(msg_uid), 0) AS mx FROM banka_chat_messages;")
                             init_chat = int((cur.fetchone() or {}).get("mx") or 0)
                             cur.execute(
                                 """
-                                INSERT INTO banka_bot_notify_state (state_key, last_id)
-                                VALUES ('chat_last_id', %s)
+                                INSERT INTO banka_bot_notify_state (state_key, last_id, payload_json)
+                                VALUES ('chat_last_id', %s, '')
                                 ON CONFLICT (state_key) DO NOTHING;
                                 """,
                                 (init_chat,),
                             )
                             last_chat = init_chat
                         else:
-                            last_chat = state_rows["chat_last_id"]
+                            last_chat = int(state_rows["chat_last_id"]["last_id"] or 0)
+
+                        cur.execute(
+                            """
+                            SELECT t.ticket_uid, t.author_uid, UPPER(COALESCE(t.status_tag, 'PENDING')) AS status_tag,
+                                   COALESCE(u.tg_user_id, 0) AS tg_user_id,
+                                   COALESCE(u.notify_support_tg, TRUE) AS notify_support_tg,
+                                   COALESCE(u.ban_flag, FALSE) AS ban_flag
+                            FROM banka_support_tickets t
+                            LEFT JOIN banka_profiles_vault u ON u.rec_uid = t.author_uid
+                            ORDER BY t.ticket_uid DESC
+                            LIMIT 300;
+                            """
+                        )
+                        all_recent_tickets = cur.fetchall()
+                        cur_status_map = {str(int(r["ticket_uid"])): str(r["status_tag"]) for r in all_recent_tickets}
+                        if "author_ticket_statuses" not in state_rows:
+                            cur.execute(
+                                """
+                                INSERT INTO banka_bot_notify_state (state_key, last_id, payload_json)
+                                VALUES ('author_ticket_statuses', 0, %s)
+                                ON CONFLICT (state_key) DO NOTHING;
+                                """,
+                                (json.dumps(cur_status_map),),
+                            )
+                        else:
+                            raw_prev = str(state_rows["author_ticket_statuses"].get("payload_json") or "{}")
+                            try:
+                                prev_map = json.loads(raw_prev)
+                                if not isinstance(prev_map, dict):
+                                    prev_map = {}
+                            except Exception:
+                                prev_map = {}
+                            for tr in all_recent_tickets:
+                                tid_s = str(int(tr["ticket_uid"]))
+                                st_now = str(tr["status_tag"])
+                                st_prev = str(prev_map.get(tid_s) or "")
+                                if st_now in ("IN_REVIEW", "APPROVED", "REJECTED", "TECH_SECTION") and st_prev != st_now:
+                                    tg_author = int(tr.get("tg_user_id") or 0)
+                                    if tg_author > 0 and not bool(tr.get("ban_flag")) and bool(tr.get("notify_support_tg")):
+                                        author_status_deliveries.append((tg_author, int(tr["ticket_uid"]), st_now))
+                            if cur_status_map != prev_map:
+                                cur.execute(
+                                    "UPDATE banka_bot_notify_state SET payload_json = %s WHERE state_key = 'author_ticket_statuses';",
+                                    (json.dumps(cur_status_map),),
+                                )
 
                         cur.execute(
                             """
@@ -3745,6 +3797,28 @@ def realtime_notifications_worker() -> None:
                     bot.send_message(tg_rec, f"новая жалоба | {unrev_cnt}", reply_markup=kb_s)
                 except Exception as send_err:
                     print(f"realtime support notify failed (tg={tg_rec}): {send_err}")
+
+            verdict_labels = {
+                "APPROVED": "Одобрено",
+                "REJECTED": "Отказано",
+                "TECH_SECTION": "Передано в тех. раздел",
+            }
+            for tg_author, tid_val, st_now in author_status_deliveries:
+                try:
+                    kb_a = types.InlineKeyboardMarkup(row_width=1)
+                    kb_a.add(
+                        types.InlineKeyboardButton(
+                            text="🔕 Откл. уведомления жалоб",
+                            callback_data="notif:mute_support",
+                        )
+                    )
+                    if st_now == "IN_REVIEW":
+                        msg_a = f"🔵 Вашу жалобу #{tid_val} взяли на рассмотрение"
+                    else:
+                        msg_a = f"⚖️ По вашей жалобе #{tid_val} вынесен вердикт: {verdict_labels.get(st_now, st_now)}"
+                    bot.send_message(tg_author, msg_a, reply_markup=kb_a)
+                except Exception as send_err:
+                    print(f"realtime author status notify failed (tg={tg_author}): {send_err}")
 
             for tg_rec, chat_title in chat_deliveries:
                 try:
