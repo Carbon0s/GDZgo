@@ -315,7 +315,18 @@ def init_bot_tables() -> None:
                         ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_stars_disabled_apk BOOLEAN DEFAULT FALSE;
                         ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_stars_disabled_tg BOOLEAN DEFAULT FALSE;
                     END IF;
+                    IF to_regclass('public.banka_profiles_vault') IS NOT NULL THEN
+                        ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS notify_support_app BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS notify_chats_app BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS notify_support_tg BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS notify_chats_tg BOOLEAN DEFAULT TRUE;
+                    END IF;
                 END $$;
+
+                CREATE TABLE IF NOT EXISTS banka_bot_notify_state (
+                    state_key VARCHAR(64) PRIMARY KEY,
+                    last_id BIGINT NOT NULL DEFAULT 0
+                );
                 """
             )
 
@@ -1211,46 +1222,38 @@ def sandbox_pay_gram_order(order_uid: int, expected_buyer_uid: int | None = None
 
 def send_gram_shop_categories(chat_id: int, gdz_user: dict[str, Any]) -> None:
     flags = get_feature_flags()
-    if flags["pay_gram_disabled_tg"]:
-        kb = types.InlineKeyboardMarkup(row_width=1)
-        if not flags["pay_stars_disabled_tg"]:
-            kb.add(types.InlineKeyboardButton(text="⬅️ Назад к Stars ⭐", callback_data="shop:menu"))
-        bot.send_message(
-            chat_id,
-            "⛔ <b>Оплата через GRAM в Telegram отключена администратором.</b>",
-            parse_mode="HTML",
-            reply_markup=kb if not flags["pay_stars_disabled_tg"] else None,
-        )
-        return
+    gram_off = flags["pay_gram_disabled_tg"]
     gp = get_runtime_gram_pricing()
     disc_note = f" (скидка -{gp['discount_pct']}%)" if gp["discount_pct"] > 0 else ""
     sbx_note = "\n🧪 <b>Включён режим Sandbox (тестовая оплата)</b>" if gp["is_sandbox"] else ""
+    off_note = "\n\n⛔ <b>Оплата через GRAM сейчас временно недоступна.</b>" if gram_off else ""
     text = (
         f"💎 <b>Оплата в GRAM (TON)</b>{sbx_note}\n"
         f"Аккаунт: <code>@{html.escape(str(gdz_user['entry_tag']))}</code>\n"
-        f"Курс: <b>1 GRAM ≈ {gp['gram_rub_rate']:g} ₽</b>{disc_note}\n\n"
+        f"Курс: <b>1 GRAM ≈ {gp['gram_rub_rate']:g} ₽</b>{disc_note}{off_note}\n\n"
         f"Доступна мгновенная оплата через <b>Gram Wallet</b> (открывается сразу с суммой или переходит на скачивание) и внутренний кошелёк <b>Telegram @wallet</b>:"
     )
+    suffix = " — ⛔ Временно недоступно" if gram_off else ""
     kb = types.InlineKeyboardMarkup(row_width=1)
     kb.add(
         types.InlineKeyboardButton(
-            text=f"👑 Premium 10 дн. — {gram_str_from_nano(nano_from_gram(gp['gram_10d']))} GRAM (~{gp['rub_10d']:.2f} ₽)",
+            text=f"👑 Premium 10 дн. — {gram_str_from_nano(nano_from_gram(gp['gram_10d']))} GRAM{suffix}",
             callback_data="buy:gram:prem10",
         ),
         types.InlineKeyboardButton(
-            text=f"👑 Premium 30 дн. — {gram_str_from_nano(nano_from_gram(gp['gram_30d']))} GRAM (~{gp['rub_30d']:.2f} ₽)",
+            text=f"👑 Premium 30 дн. — {gram_str_from_nano(nano_from_gram(gp['gram_30d']))} GRAM{suffix}",
             callback_data="buy:gram:prem30",
         ),
         types.InlineKeyboardButton(
-            text=f"🪙 Купить монеты за GRAM ({gp['coins_per_rub']:g} 🪙 / ₽)",
+            text=f"🪙 Купить монеты за GRAM{suffix}",
             callback_data="shop:gram_coins",
         ),
         types.InlineKeyboardButton(
-            text="🎨 Фоны профиля за GRAM",
+            text=f"🎨 Фоны профиля за GRAM{suffix}",
             callback_data="shop:gram_bgs",
         ),
         types.InlineKeyboardButton(
-            text="⬅️ Назад к Stars ⭐",
+            text="⬅️ Назад в магазин",
             callback_data="shop:menu",
         ),
     )
@@ -1591,6 +1594,12 @@ def main_menu_markup(linked_login: str = "") -> types.InlineKeyboardMarkup:
         types.InlineKeyboardButton(
             text="🔐 Ввести код для входа",
             callback_data="tgauth:enter_code",
+        )
+    )
+    kb.add(
+        types.InlineKeyboardButton(
+            text="🔔 Уведомления (чаты / жалобы)",
+            callback_data="notif:menu",
         )
     )
     acc_text = (
@@ -1937,21 +1946,11 @@ def send_shop_categories(chat_id: int, gdz_user: dict[str, Any]) -> None:
     flags = get_feature_flags()
     stars_off = flags["pay_stars_disabled_tg"]
     gram_off = flags["pay_gram_disabled_tg"]
-    if stars_off and gram_off:
-        kb = types.InlineKeyboardMarkup(row_width=1)
-        kb.add(types.InlineKeyboardButton(text="🔄 Сменить аккаунт", callback_data="shop:link"))
-        bot.send_message(
-            chat_id,
-            f"🛍 <b>Магазин GDZgo</b>\n"
-            f"Аккаунт: <code>@{html.escape(str(gdz_user['entry_tag']))}</code>\n\n"
-            f"⛔ <b>Оплата через Telegram (Stars и GRAM) сейчас отключена администратором.</b>",
-            parse_mode="HTML",
-            reply_markup=kb,
-        )
-        return
     pricing = get_runtime_pricing()
     rate = pricing["coins_per_star"]
     disc_note = f" (скидка -{pricing['discount_pct']}%)" if pricing["discount_pct"] > 0 else ""
+    stars_suffix = " — ⛔ Временно недоступно" if stars_off else ""
+    gram_suffix = " — ⛔ Временно недоступно" if gram_off else ""
     text = (
         f"🛍 <b>Магазин GDZgo</b>\n"
         f"Аккаунт: <code>@{html.escape(str(gdz_user['entry_tag']))}</code>\n"
@@ -1959,33 +1958,31 @@ def send_shop_categories(chat_id: int, gdz_user: dict[str, Any]) -> None:
         f"Выберите способ оплаты{disc_note}:"
     )
     kb = types.InlineKeyboardMarkup(row_width=1)
-    if not stars_off:
-        kb.add(
-            types.InlineKeyboardButton(
-                text=f"👑 Premium 10 дней — ⭐ {pricing['stars_10d']}",
-                callback_data="buy:prem10",
-            ),
-            types.InlineKeyboardButton(
-                text=f"👑 Premium 30 дней — ⭐ {pricing['stars_30d']}",
-                callback_data="buy:prem30",
-            ),
-            types.InlineKeyboardButton(
-                text=f"🪙 Купить монеты (1⭐ ≈ {rate:g} монет)",
-                callback_data="shop:coins",
-            ),
-            types.InlineKeyboardButton(
-                text="🎨 Фоны профиля за ⭐",
-                callback_data="shop:bgs",
-            ),
-        )
-    if not gram_off:
-        kb.add(
-            types.InlineKeyboardButton(
-                text="💎 Оплата GRAM (Gram Wallet / @wallet)",
-                callback_data="shop:gram",
-            )
-        )
     kb.add(
+        types.InlineKeyboardButton(
+            text=f"👑 Premium 10 дней — ⭐ {pricing['stars_10d']}{stars_suffix}",
+            callback_data="buy:prem10",
+        ),
+        types.InlineKeyboardButton(
+            text=f"👑 Premium 30 дней — ⭐ {pricing['stars_30d']}{stars_suffix}",
+            callback_data="buy:prem30",
+        ),
+        types.InlineKeyboardButton(
+            text=f"🪙 Купить монеты (1⭐ ≈ {rate:g} монет){stars_suffix}",
+            callback_data="shop:coins",
+        ),
+        types.InlineKeyboardButton(
+            text=f"🎨 Фоны профиля за ⭐{stars_suffix}",
+            callback_data="shop:bgs",
+        ),
+        types.InlineKeyboardButton(
+            text=f"💎 Оплата GRAM (Gram Wallet / @wallet){gram_suffix}",
+            callback_data="shop:gram",
+        ),
+        types.InlineKeyboardButton(
+            text="❓ О Premium (преимущества)",
+            callback_data="shop:prem_info",
+        ),
         types.InlineKeyboardButton(
             text="🔄 Сменить аккаунт",
             callback_data="shop:link",
@@ -2507,6 +2504,106 @@ def handle_callback(call: types.CallbackQuery) -> None:
         send_shop_categories(chat_id, gdz_user)
         return
 
+    if data == "notif:menu" or data in ("notif:toggle_chats", "notif:toggle_support", "notif:mute_chats", "notif:mute_support"):
+        bound_u = get_bound_gdz_user(call.from_user.id)
+        if not bound_u:
+            bot.answer_callback_query(
+                call.id,
+                "Сначала закрепите аккаунт GDZgo в настройках или через вход по Telegram",
+                show_alert=True,
+            )
+            return
+        uid_b = int(bound_u["rec_uid"])
+        with db_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT rec_uid, entry_tag, rank_badge, perms_json,
+                           COALESCE(notify_chats_tg, TRUE) AS notify_chats_tg,
+                           COALESCE(notify_support_tg, TRUE) AS notify_support_tg
+                    FROM banka_profiles_vault
+                    WHERE rec_uid = %s;
+                    """,
+                    (uid_b,),
+                )
+                prof = cur.fetchone()
+                if not prof:
+                    bot.answer_callback_query(call.id, "Профиль не найден", show_alert=True)
+                    return
+                cur_chats = bool(prof["notify_chats_tg"])
+                cur_supp = bool(prof["notify_support_tg"])
+                if data == "notif:toggle_chats":
+                    cur_chats = not cur_chats
+                    cur.execute("UPDATE banka_profiles_vault SET notify_chats_tg = %s WHERE rec_uid = %s;", (cur_chats, uid_b))
+                    bot.answer_callback_query(call.id, "Уведомления чатов включены 🔔" if cur_chats else "Уведомления чатов отключены 🔕")
+                elif data == "notif:mute_chats":
+                    cur_chats = False
+                    cur.execute("UPDATE banka_profiles_vault SET notify_chats_tg = FALSE WHERE rec_uid = %s;", (uid_b,))
+                    bot.answer_callback_query(call.id, "🔕 Уведомления о сообщениях в чатах отключены")
+                    if call.message:
+                        try:
+                            bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
+                        except Exception:
+                            pass
+                    return
+                elif data == "notif:toggle_support":
+                    cur_supp = not cur_supp
+                    cur.execute("UPDATE banka_profiles_vault SET notify_support_tg = %s WHERE rec_uid = %s;", (cur_supp, uid_b))
+                    bot.answer_callback_query(call.id, "Уведомления о жалобах включены 🔔" if cur_supp else "Уведомления о жалобах отключены 🔕")
+                elif data == "notif:mute_support":
+                    cur_supp = False
+                    cur.execute("UPDATE banka_profiles_vault SET notify_support_tg = FALSE WHERE rec_uid = %s;", (uid_b,))
+                    bot.answer_callback_query(call.id, "🔕 Уведомления о жалобах отключены")
+                    if call.message:
+                        try:
+                            bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
+                        except Exception:
+                            pass
+                    return
+                else:
+                    bot.answer_callback_query(call.id)
+
+        role_u = str(prof.get("rank_badge") or "STUDENT").upper()
+        perms_u: dict[str, Any] = {}
+        try:
+            perms_u = json.loads(prof.get("perms_json") or "{}")
+            if not isinstance(perms_u, dict):
+                perms_u = {}
+        except Exception:
+            perms_u = {}
+        is_staff_support = role_u == "ADMIN" or (
+            role_u == "MODERATOR" and (bool(perms_u.get("answerSupportTickets")) or bool(perms_u.get("viewTechSupport")))
+        )
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        kb.add(
+            types.InlineKeyboardButton(
+                text=f"{'🔔' if cur_chats else '🔕'} Чаты: {'Включены' if cur_chats else 'Отключены'}",
+                callback_data="notif:toggle_chats",
+            )
+        )
+        if is_staff_support:
+            kb.add(
+                types.InlineKeyboardButton(
+                    text=f"{'🔔' if cur_supp else '🔕'} Жалобы (поддержка): {'Включены' if cur_supp else 'Отключены'}",
+                    callback_data="notif:toggle_support",
+                )
+            )
+        kb.add(types.InlineKeyboardButton(text="⬅️ Главное меню", callback_data="shop:menu"))
+        msg_txt = (
+            f"🔔 <b>Настройки уведомлений в Telegram</b>\n"
+            f"Аккаунт: <code>@{html.escape(str(prof['entry_tag']))}</code>\n\n"
+            f"• Чаты: <b>{'Включены' if cur_chats else 'Отключены'}</b>\n"
+            + (f"• Новые жалобы: <b>{'Включены' if cur_supp else 'Отключены'}</b>\n" if is_staff_support else "")
+        )
+        if call.message and data.startswith("notif:toggle_"):
+            try:
+                bot.edit_message_text(msg_txt, chat_id, call.message.message_id, parse_mode="HTML", reply_markup=kb)
+                return
+            except Exception:
+                pass
+        bot.send_message(chat_id, msg_txt, parse_mode="HTML", reply_markup=kb)
+        return
+
     gdz_user = get_linked_gdz_user(call.from_user.id)
     if not gdz_user:
         bot.answer_callback_query(call.id, "Сначала привяжите аккаунт GDZgo", show_alert=True)
@@ -2525,6 +2622,22 @@ def handle_callback(call: types.CallbackQuery) -> None:
         if flags["pay_gram_disabled_tg"]:
             bot.answer_callback_query(call.id, "⛔ Оплата через GRAM в Telegram отключена администратором", show_alert=True)
             return
+
+    if data == "shop:prem_info":
+        bot.answer_callback_query(call.id)
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        kb.add(types.InlineKeyboardButton(text="⬅️ Назад в магазин", callback_data="shop:menu"))
+        bot.send_message(
+            chat_id,
+            "👑 <b>Что даёт GDZgo Premium:</b>\n\n"
+            "1️⃣ <b>Доступ к ответам с пометкой Premium</b> — открывайте закрытые материалы и решения сразу без траты монет.\n"
+            "2️⃣ <b>Цветной ник</b> — выбирайте двухцветный градиент ника в профиле и чатах.\n"
+            "3️⃣ <b>+3 монеты каждый день</b> — при нахождении в приложении от 3 минут в день.\n"
+            "4️⃣ <b>Приоритетный ответ в жалобах</b> — ваши обращения всегда в самом верху списка с красной меткой <b>!</b>.",
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+        return
 
     if data == "buy:prem10":
         bot.answer_callback_query(call.id)
@@ -3453,6 +3566,201 @@ def login_alerts_worker() -> None:
         except Exception as err:
             print(f"login_alerts_worker error: {err}")
         time.sleep(2.0)
+
+
+def _staff_can_receive_support_alerts(row: dict[str, Any]) -> bool:
+    role = str(row.get("rank_badge") or "STUDENT").upper()
+    if role == "ADMIN":
+        return True
+    if role != "MODERATOR":
+        return False
+    raw = str(row.get("perms_json") or "").strip()
+    if not raw:
+        return False
+    try:
+        perms = json.loads(raw)
+        if not isinstance(perms, dict):
+            return False
+        return bool(perms.get("answerSupportTickets")) or bool(perms.get("viewTechSupport"))
+    except Exception:
+        return False
+
+
+def realtime_notifications_worker() -> None:
+    while True:
+        try:
+            support_deliveries: list[tuple[int, int]] = []
+            chat_deliveries: list[tuple[int, str]] = []
+            with db_connect() as conn:
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            SELECT state_key, last_id
+                            FROM banka_bot_notify_state
+                            WHERE state_key IN ('support_last_id', 'chat_last_id')
+                            FOR UPDATE;
+                            """
+                        )
+                        state_rows = {str(r["state_key"]): int(r["last_id"] or 0) for r in cur.fetchall()}
+
+                        if "support_last_id" not in state_rows:
+                            cur.execute("SELECT COALESCE(MAX(ticket_uid), 0) AS mx FROM banka_support_tickets;")
+                            init_sup = int((cur.fetchone() or {}).get("mx") or 0)
+                            cur.execute(
+                                """
+                                INSERT INTO banka_bot_notify_state (state_key, last_id)
+                                VALUES ('support_last_id', %s)
+                                ON CONFLICT (state_key) DO NOTHING;
+                                """,
+                                (init_sup,),
+                            )
+                            last_sup = init_sup
+                        else:
+                            last_sup = state_rows["support_last_id"]
+
+                        if "chat_last_id" not in state_rows:
+                            cur.execute("SELECT COALESCE(MAX(msg_uid), 0) AS mx FROM banka_chat_messages;")
+                            init_chat = int((cur.fetchone() or {}).get("mx") or 0)
+                            cur.execute(
+                                """
+                                INSERT INTO banka_bot_notify_state (state_key, last_id)
+                                VALUES ('chat_last_id', %s)
+                                ON CONFLICT (state_key) DO NOTHING;
+                                """,
+                                (init_chat,),
+                            )
+                            last_chat = init_chat
+                        else:
+                            last_chat = state_rows["chat_last_id"]
+
+                        cur.execute(
+                            """
+                            SELECT ticket_uid, author_uid
+                            FROM banka_support_tickets
+                            WHERE ticket_uid > %s
+                            ORDER BY ticket_uid ASC
+                            LIMIT 25;
+                            """,
+                            (last_sup,),
+                        )
+                        new_tickets = cur.fetchall()
+                        if new_tickets:
+                            max_sup = max(int(t["ticket_uid"]) for t in new_tickets)
+                            cur.execute(
+                                "SELECT COUNT(*) AS unrev FROM banka_support_tickets WHERE status_tag IN ('PENDING', 'IN_REVIEW');"
+                            )
+                            unrev_cnt = int((cur.fetchone() or {}).get("unrev") or 0)
+                            cur.execute(
+                                """
+                                SELECT rec_uid, rank_badge, perms_json, tg_user_id
+                                FROM banka_profiles_vault
+                                WHERE COALESCE(ban_flag, FALSE) = FALSE
+                                  AND COALESCE(tg_user_id, 0) > 0
+                                  AND COALESCE(notify_support_tg, TRUE) = TRUE
+                                  AND rank_badge IN ('ADMIN', 'MODERATOR');
+                                """
+                            )
+                            staff_rows = cur.fetchall()
+                            for st in staff_rows:
+                                if not _staff_can_receive_support_alerts(st):
+                                    continue
+                                st_uid = int(st["rec_uid"])
+                                st_tg = int(st["tg_user_id"])
+                                st_role = str(st.get("rank_badge") or "").upper()
+                                has_visible = any(
+                                    st_role == "ADMIN" or int(t.get("author_uid") or 0) != st_uid
+                                    for t in new_tickets
+                                )
+                                if has_visible and st_tg > 0:
+                                    support_deliveries.append((st_tg, max(1, unrev_cnt)))
+                            cur.execute(
+                                "UPDATE banka_bot_notify_state SET last_id = %s WHERE state_key = 'support_last_id';",
+                                (max_sup,),
+                            )
+
+                        cur.execute(
+                            """
+                            SELECT
+                                u.tg_user_id,
+                                m.room_uid,
+                                MAX(m.msg_uid) AS max_msg_uid,
+                                MAX(
+                                    CASE
+                                        WHEN r.kind_tag = 'DIRECT' THEN COALESCE(NULLIF(TRIM(su.title_first || ' ' || su.title_last), ''), su.entry_tag, 'Личный чат')
+                                        ELSE COALESCE(NULLIF(r.title_txt, ''), 'Групповой чат')
+                                    END
+                                ) AS chat_title
+                            FROM banka_chat_messages m
+                            INNER JOIN banka_chat_rooms r ON r.room_uid = m.room_uid
+                            INNER JOIN banka_chat_members cm
+                                ON cm.room_uid = m.room_uid
+                               AND cm.member_uid <> m.sender_uid
+                               AND COALESCE(cm.is_ghost_member, FALSE) = FALSE
+                               AND COALESCE(cm.is_banned_in_group, FALSE) = FALSE
+                            INNER JOIN banka_profiles_vault u
+                                ON u.rec_uid = cm.member_uid
+                               AND COALESCE(u.ban_flag, FALSE) = FALSE
+                               AND COALESCE(u.tg_user_id, 0) > 0
+                               AND COALESCE(u.notify_chats_tg, TRUE) = TRUE
+                            LEFT JOIN banka_profiles_vault su ON su.rec_uid = m.sender_uid
+                            WHERE m.msg_uid > %s
+                              AND COALESCE(m.is_deleted, FALSE) = FALSE
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM banka_user_blocks b
+                                  WHERE b.blocker_uid = u.rec_uid AND b.blocked_uid = m.sender_uid
+                              )
+                            GROUP BY u.tg_user_id, m.room_uid
+                            ORDER BY MAX(m.msg_uid) ASC
+                            LIMIT 60;
+                            """,
+                            (last_chat,),
+                        )
+                        new_chat_rows = cur.fetchall()
+                        cur.execute(
+                            "SELECT COALESCE(MAX(msg_uid), %s) AS mx FROM banka_chat_messages WHERE msg_uid > %s;",
+                            (last_chat, last_chat),
+                        )
+                        max_chat = int((cur.fetchone() or {}).get("mx") or last_chat)
+                        if max_chat > last_chat:
+                            cur.execute(
+                                "UPDATE banka_bot_notify_state SET last_id = %s WHERE state_key = 'chat_last_id';",
+                                (max_chat,),
+                            )
+                        for cr in new_chat_rows:
+                            tg_rec = int(cr.get("tg_user_id") or 0)
+                            title = str(cr.get("chat_title") or "Чат").strip() or "Чат"
+                            if tg_rec > 0:
+                                chat_deliveries.append((tg_rec, title))
+
+            for tg_rec, unrev_cnt in support_deliveries:
+                try:
+                    kb_s = types.InlineKeyboardMarkup(row_width=1)
+                    kb_s.add(
+                        types.InlineKeyboardButton(
+                            text="🔕 Откл. уведомления жалоб",
+                            callback_data="notif:mute_support",
+                        )
+                    )
+                    bot.send_message(tg_rec, f"новая жалоба | {unrev_cnt}", reply_markup=kb_s)
+                except Exception as send_err:
+                    print(f"realtime support notify failed (tg={tg_rec}): {send_err}")
+
+            for tg_rec, chat_title in chat_deliveries:
+                try:
+                    kb_c = types.InlineKeyboardMarkup(row_width=1)
+                    kb_c.add(
+                        types.InlineKeyboardButton(
+                            text="🔕 Откл. уведомления чатов",
+                            callback_data="notif:mute_chats",
+                        )
+                    )
+                    bot.send_message(tg_rec, f"новое сообщение! с чата: {chat_title}", reply_markup=kb_c)
+                except Exception as send_err:
+                    print(f"realtime chat notify failed (tg={tg_rec}): {send_err}")
+        except Exception as err:
+            print(f"realtime_notifications_worker error: {err}")
+        time.sleep(2.5)
 
 
 # -----------------------------
@@ -5197,6 +5505,7 @@ if __name__ == "__main__":
     init_bot_tables()
     threading.Thread(target=cancelled_invoice_watcher, daemon=True).start()
     threading.Thread(target=login_alerts_worker, daemon=True).start()
+    threading.Thread(target=realtime_notifications_worker, daemon=True).start()
     threading.Thread(target=start_web_server, daemon=True).start()
     while True:
         try:
