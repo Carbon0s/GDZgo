@@ -2507,7 +2507,7 @@ def handle_callback(call: types.CallbackQuery) -> None:
         return
 
     if data == "notif:menu" or data in ("notif:toggle_chats", "notif:toggle_support", "notif:mute_chats", "notif:mute_support"):
-        bound_u = get_bound_gdz_user(call.from_user.id)
+        bound_u = get_bound_gdz_user(call.from_user.id) or get_linked_gdz_user(call.from_user.id)
         if not bound_u:
             bot.answer_callback_query(
                 call.id,
@@ -3644,7 +3644,14 @@ def realtime_notifications_worker() -> None:
                         cur.execute(
                             """
                             SELECT t.ticket_uid, t.author_uid, UPPER(COALESCE(t.status_tag, 'PENDING')) AS status_tag,
-                                   COALESCE(u.tg_user_id, 0) AS tg_user_id,
+                                   COALESCE(
+                                       NULLIF(u.tg_user_id, 0),
+                                       COALESCE((
+                                           SELECT MAX(NULLIF(bu.tg_user_id, 0))
+                                           FROM banka_bot_users bu
+                                           WHERE COALESCE(NULLIF(bu.linked_gdz_uid, 0), NULLIF(bu.gdz_user_id, 0), 0) = t.author_uid
+                                       ), 0)
+                                   ) AS tg_user_id,
                                    COALESCE(u.notify_support_tg, TRUE) AS notify_support_tg,
                                    COALESCE(u.ban_flag, FALSE) AS ban_flag
                             FROM banka_support_tickets t
@@ -3705,12 +3712,23 @@ def realtime_notifications_worker() -> None:
                             unrev_cnt = int((cur.fetchone() or {}).get("unrev") or 0)
                             cur.execute(
                                 """
-                                SELECT rec_uid, rank_badge, perms_json, tg_user_id
-                                FROM banka_profiles_vault
-                                WHERE COALESCE(ban_flag, FALSE) = FALSE
-                                  AND COALESCE(tg_user_id, 0) > 0
-                                  AND COALESCE(notify_support_tg, TRUE) = TRUE
-                                  AND rank_badge IN ('ADMIN', 'MODERATOR');
+                                SELECT rec_uid, rank_badge, perms_json, effective_tg_user_id AS tg_user_id
+                                FROM (
+                                    SELECT rec_uid, rank_badge, perms_json,
+                                           COALESCE(
+                                               NULLIF(tg_user_id, 0),
+                                               COALESCE((
+                                                   SELECT MAX(NULLIF(bu.tg_user_id, 0))
+                                                   FROM banka_bot_users bu
+                                                   WHERE COALESCE(NULLIF(bu.linked_gdz_uid, 0), NULLIF(bu.gdz_user_id, 0), 0) = rec_uid
+                                               ), 0)
+                                           ) AS effective_tg_user_id
+                                    FROM banka_profiles_vault
+                                    WHERE COALESCE(ban_flag, FALSE) = FALSE
+                                      AND COALESCE(notify_support_tg, TRUE) = TRUE
+                                      AND rank_badge IN ('ADMIN', 'MODERATOR')
+                                ) st_sub
+                                WHERE effective_tg_user_id > 0;
                                 """
                             )
                             staff_rows = cur.fetchall()
@@ -3734,36 +3752,51 @@ def realtime_notifications_worker() -> None:
                         cur.execute(
                             """
                             SELECT
-                                u.tg_user_id,
-                                m.room_uid,
-                                MAX(m.msg_uid) AS max_msg_uid,
-                                MAX(
+                                s.tg_user_id,
+                                s.room_uid,
+                                s.room_kind,
+                                MAX(s.msg_uid) AS max_msg_uid,
+                                MAX(s.chat_title) AS chat_title
+                            FROM (
+                                SELECT
+                                    COALESCE(
+                                        NULLIF(u.tg_user_id, 0),
+                                        COALESCE((
+                                            SELECT MAX(NULLIF(bu.tg_user_id, 0))
+                                            FROM banka_bot_users bu
+                                            WHERE COALESCE(NULLIF(bu.linked_gdz_uid, 0), NULLIF(bu.gdz_user_id, 0), 0) = u.rec_uid
+                                        ), 0)
+                                    ) AS tg_user_id,
+                                    m.room_uid,
+                                    UPPER(COALESCE(r.kind_tag, 'DIRECT')) AS room_kind,
+                                    m.msg_uid,
                                     CASE
-                                        WHEN r.kind_tag = 'DIRECT' THEN COALESCE(NULLIF(TRIM(su.title_first || ' ' || su.title_last), ''), su.entry_tag, 'Личный чат')
+                                        WHEN UPPER(COALESCE(r.kind_tag, 'DIRECT')) IN ('DIRECT', 'DM')
+                                            THEN COALESCE(NULLIF(TRIM(COALESCE(su.title_first, '') || ' ' || COALESCE(su.title_last, '')), ''), su.entry_tag, 'Личный чат')
                                         ELSE COALESCE(NULLIF(r.title_txt, ''), 'Групповой чат')
-                                    END
-                                ) AS chat_title
-                            FROM banka_chat_messages m
-                            INNER JOIN banka_chat_rooms r ON r.room_uid = m.room_uid
-                            INNER JOIN banka_chat_members cm
-                                ON cm.room_uid = m.room_uid
-                               AND cm.member_uid <> m.sender_uid
-                               AND COALESCE(cm.is_ghost_member, FALSE) = FALSE
-                               AND COALESCE(cm.is_banned_in_group, FALSE) = FALSE
-                            INNER JOIN banka_profiles_vault u
-                                ON u.rec_uid = cm.member_uid
-                               AND COALESCE(u.ban_flag, FALSE) = FALSE
-                               AND COALESCE(u.tg_user_id, 0) > 0
-                               AND COALESCE(u.notify_chats_tg, TRUE) = TRUE
-                            LEFT JOIN banka_profiles_vault su ON su.rec_uid = m.sender_uid
-                            WHERE m.msg_uid > %s
-                              AND COALESCE(m.is_deleted, FALSE) = FALSE
-                              AND NOT EXISTS (
-                                  SELECT 1 FROM banka_user_blocks b
-                                  WHERE b.blocker_uid = u.rec_uid AND b.blocked_uid = m.sender_uid
-                              )
-                            GROUP BY u.tg_user_id, m.room_uid
-                            ORDER BY MAX(m.msg_uid) ASC
+                                    END AS chat_title
+                                FROM banka_chat_messages m
+                                INNER JOIN banka_chat_rooms r ON r.room_uid = m.room_uid
+                                INNER JOIN banka_chat_members cm
+                                    ON cm.room_uid = m.room_uid
+                                   AND cm.member_uid <> m.sender_uid
+                                   AND COALESCE(cm.is_ghost_member, FALSE) = FALSE
+                                   AND COALESCE(cm.is_banned_in_group, FALSE) = FALSE
+                                INNER JOIN banka_profiles_vault u
+                                    ON u.rec_uid = cm.member_uid
+                                   AND COALESCE(u.ban_flag, FALSE) = FALSE
+                                   AND COALESCE(u.notify_chats_tg, TRUE) = TRUE
+                                LEFT JOIN banka_profiles_vault su ON su.rec_uid = m.sender_uid
+                                WHERE m.msg_uid > %s
+                                  AND COALESCE(m.is_deleted, FALSE) = FALSE
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM banka_user_blocks b
+                                      WHERE b.blocker_uid = u.rec_uid AND b.blocked_uid = m.sender_uid
+                                  )
+                            ) s
+                            WHERE s.tg_user_id > 0
+                            GROUP BY s.tg_user_id, s.room_uid, s.room_kind
+                            ORDER BY MAX(s.msg_uid) ASC
                             LIMIT 60;
                             """,
                             (last_chat,),
@@ -3782,8 +3815,9 @@ def realtime_notifications_worker() -> None:
                         for cr in new_chat_rows:
                             tg_rec = int(cr.get("tg_user_id") or 0)
                             title = str(cr.get("chat_title") or "Чат").strip() or "Чат"
+                            r_kind = str(cr.get("room_kind") or "DIRECT").upper()
                             if tg_rec > 0:
-                                chat_deliveries.append((tg_rec, title))
+                                chat_deliveries.append((tg_rec, title, r_kind))
 
             for tg_rec, unrev_cnt in support_deliveries:
                 try:
@@ -3820,7 +3854,7 @@ def realtime_notifications_worker() -> None:
                 except Exception as send_err:
                     print(f"realtime author status notify failed (tg={tg_author}): {send_err}")
 
-            for tg_rec, chat_title in chat_deliveries:
+            for tg_rec, chat_title, r_kind in chat_deliveries:
                 try:
                     kb_c = types.InlineKeyboardMarkup(row_width=1)
                     kb_c.add(
@@ -3829,7 +3863,11 @@ def realtime_notifications_worker() -> None:
                             callback_data="notif:mute_chats",
                         )
                     )
-                    bot.send_message(tg_rec, f"новое сообщение! с чата: {chat_title}", reply_markup=kb_c)
+                    if r_kind in ("DIRECT", "DM"):
+                        msg_c = f"💬 Новое сообщение в ЛС от {chat_title}"
+                    else:
+                        msg_c = f"💬 Новое сообщение в чате: {chat_title}"
+                    bot.send_message(tg_rec, msg_c, reply_markup=kb_c)
                 except Exception as send_err:
                     print(f"realtime chat notify failed (tg={tg_rec}): {send_err}")
         except Exception as err:
