@@ -404,7 +404,7 @@ def find_or_create_gdz_user_for_tg(cur: psycopg.Cursor, tg_user: types.User) -> 
     tg_uid = int(tg_user.id)
     uname = (tg_user.username or "").strip().lstrip("@")
     fname = (tg_user.first_name or "").strip() or "Ученик"
-    lname = (tg_user.last_name or "").strip() or "GDZgo"
+    lname = (tg_user.last_name or "").strip() or "GDZai"
 
     cur.execute(
         """
@@ -464,7 +464,7 @@ def find_or_create_gdz_user_for_tg(cur: psycopg.Cursor, tg_user: types.User) -> 
     )
     new_row = cur.fetchone()
     if not new_row:
-        raise RuntimeError("Не удалось создать профиль GDZgo")
+        raise RuntimeError("Не удалось создать профиль GDZai")
     return new_row, True
 
 
@@ -728,12 +728,12 @@ def get_runtime_gram_pricing() -> dict[str, Any]:
 def describe_gram_order(row: dict[str, Any]) -> str:
     kind = str(row.get("order_kind") or "PREMIUM").upper()
     if kind == "COINS":
-        return f"🪙 {int(row.get('coins_amount') or 0)} монет GDZgo"
+        return f"🪙 {int(row.get('coins_amount') or 0)} монет GDZai"
     if kind == "BACKGROUND":
         bg_title = str(row.get("bg_title") or f"Фон #{int(row.get('target_bg_id') or 0)}")
         return f"🎨 Фон «{bg_title}»"
     days = max(1, int(row.get("plan_days") or 30))
-    return f"👑 GDZgo Premium ({days} дн.)"
+    return f"👑 GDZai Premium ({days} дн.)"
 
 
 def create_gram_order_for_tg_buyer(
@@ -965,7 +965,7 @@ def _fetch_ton_incoming_txs_sync(wallet_addr: str) -> list[dict[str, Any]]:
         (f"https://toncenter.com/api/v3/transactions?account={enc_w}&limit=50", _parse_toncenter_txs_json),
     ):
         try:
-            req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "GDZgoBot/1.0"})
+            req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "GDZaiBot/1.0"})
             with urllib.request.urlopen(req, timeout=14) as resp:
                 if resp.status == 200:
                     collected.extend(parser(resp.read().decode("utf-8", errors="ignore"), wallet_addr))
@@ -1321,7 +1321,7 @@ def describe_order(row: dict[str, Any]) -> tuple[str, str]:
     if kind == "COINS":
         coins = int(row.get("coins_amount") or 0)
         return (
-            f"{coins} монет GDZgo",
+            f"{coins} монет GDZai",
             f"Пополнение баланса на {coins} монет для аккаунта @{row.get('buyer_login') or 'user'}",
         )
     if kind == "BACKGROUND":
@@ -1332,7 +1332,7 @@ def describe_order(row: dict[str, Any]) -> tuple[str, str]:
         )
     days = int(row.get("plan_days") or 30)
     return (
-        f"GDZgo Premium ({days} дн.)",
+        f"GDZai Premium ({days} дн.)",
         f"Премиум-доступ на {days} дней для аккаунта @{row.get('buyer_login') or 'user'}",
     )
 
@@ -1600,14 +1600,14 @@ def main_menu_markup(linked_login: str = "") -> types.InlineKeyboardMarkup:
     )
     kb.add(
         types.InlineKeyboardButton(
-            text="🔔 Уведомления (чаты / жалобы)",
+            text="🔔 Уведомления (жалобы)",
             callback_data="notif:menu",
         )
     )
     acc_text = (
-        f"🔄 Сменить аккаунт GDZgo (@{linked_login})"
+        f"🔄 Сменить аккаунт GDZai (@{linked_login})"
         if linked_login
-        else "🔗 Привязать аккаунт GDZgo"
+        else "🔗 Привязать аккаунт GDZai"
     )
     kb.add(types.InlineKeyboardButton(text=acc_text, callback_data="shop:link"))
     return kb
@@ -1696,9 +1696,9 @@ def prompt_enter_auth_code(chat_id: int, tg_user_id: int) -> None:
             user_states.pop(tg_user_id, None)
         bot.send_message(
             chat_id,
-            "🔗 <b>К вашему Telegram ещё не привязан аккаунт GDZgo.</b>\n\n"
+            "🔗 <b>К вашему Telegram ещё не привязан аккаунт GDZai.</b>\n\n"
             "Сначала закрепите аккаунт через <code>/link ваш_логин ваш_пароль</code> "
-            "или в приложении GDZgo (Настройки → «Закрепить Telegram»), "
+            "или в приложении GDZai (Настройки → «Закрепить Telegram»), "
             "после чего вы сможете входить по 6-значному коду.",
             parse_mode="HTML",
             reply_markup=main_menu_markup(),
@@ -1709,7 +1709,7 @@ def prompt_enter_auth_code(chat_id: int, tg_user_id: int) -> None:
             user_states.pop(tg_user_id, None)
         bot.send_message(
             chat_id,
-            "⛔ Закреплённый аккаунт GDZgo заблокирован.",
+            "⛔ Закреплённый аккаунт GDZai заблокирован.",
             reply_markup=main_menu_markup(),
         )
         return
@@ -1720,7 +1720,7 @@ def prompt_enter_auth_code(chat_id: int, tg_user_id: int) -> None:
         chat_id,
         f"🔐 <b>Вход в аккаунт по коду</b>\n\n"
         f"Закреплённый аккаунт: <code>@{login_str}</code>\n"
-        f"Откройте вход через Telegram в приложении GDZgo на телефоне или другом устройстве и введите <b>6-значный код</b> с экрана:",
+        f"Откройте вход через Telegram в приложении GDZai на телефоне или другом устройстве и введите <b>6-значный код</b> с экрана:",
         parse_mode="HTML",
         reply_markup=tgauth_cancel_input_markup(),
     )
@@ -1954,7 +1954,7 @@ def send_shop_categories(chat_id: int, gdz_user: dict[str, Any]) -> None:
     stars_suffix = " — ⛔ Временно недоступно" if stars_off else ""
     gram_suffix = " — ⛔ Временно недоступно" if gram_off else ""
     text = (
-        f"🛍 <b>Магазин GDZgo</b>\n"
+        f"🛍 <b>Магазин GDZai</b>\n"
         f"Аккаунт: <code>@{html.escape(str(gdz_user['entry_tag']))}</code>\n"
         f"Баланс монет: <b>{int(gdz_user['vault_tokens'])}</b>\n\n"
         f"Выберите способ оплаты{disc_note}:"
@@ -1999,13 +1999,13 @@ def send_tg_auth_prompt(chat_id: int, req_row: dict[str, Any]) -> bool:
         return False
     mode = str(req_row.get("mode") or "AUTO").upper()
     dev = html.escape(str(req_row.get("device_model") or "Устройство"))
-    src = html.escape(str(req_row.get("source_app") or "GDZgo"))
+    src = html.escape(str(req_row.get("source_app") or "GDZai"))
     c1 = html.escape(str(req_row.get("code1") or ""))
     c2 = html.escape(str(req_row.get("code2") or ""))
     gdz_login = html.escape(str(req_row.get("gdz_login") or "").lstrip("@"))
 
     if mode == "BIND":
-        header = "🔗 <b>Закрепление аккаунта GDZgo за Telegram</b>"
+        header = "🔗 <b>Закрепление аккаунта GDZai за Telegram</b>"
         acc_line = f"👤 Аккаунт: <b>@{gdz_login}</b>\n" if gdz_login else ""
         btn_txt = f"🔗 Закрепить @{gdz_login} ({c2})" if gdz_login else f"🔗 Закрепить аккаунт ({c2})"
         desc = "Нажмите кнопку ниже, чтобы закрепить этот аккаунт за вашим Telegram для входа по 1 кнопке без пароля:"
@@ -2015,7 +2015,7 @@ def send_tg_auth_prompt(chat_id: int, req_row: dict[str, Any]) -> bool:
         btn_txt = f"✅ Войти в @{gdz_login} ({c2})" if gdz_login else f"✅ Подтвердить вход ({c2})"
         desc = "Если это вы входите без пароля, нажмите кнопку ниже для мгновенного входа:"
     else:
-        header = "🔐 <b>Подтверждение входа в GDZgo</b>"
+        header = "🔐 <b>Подтверждение входа в GDZai</b>"
         acc_line = ""
         btn_txt = f"✅ Подтвердить вход ({c2})"
         desc = "Если коды на экране и здесь совпадают и это вы, нажмите кнопку ниже:"
@@ -2191,8 +2191,8 @@ def handle_start(message: types.Message) -> None:
     linked_login = str(linked["entry_tag"]) if linked else ""
     bot.send_message(
         message.chat.id,
-        "⭐ <b>Официальный бот GDZgo</b>\n\n"
-        "• Нажмите «Оплатить в Telegram Stars» в приложении GDZgo — и счёт откроется здесь автоматически.\n"
+        "⭐ <b>Официальный бот GDZai</b>\n\n"
+        "• Нажмите «Оплатить в Telegram Stars» в приложении GDZai — и счёт откроется здесь автоматически.\n"
         "• Команда <code>/gram</code> открывает оплату в <b>GRAM</b> через <b>Gram Wallet</b> или внутренний <b>@wallet</b>.\n"
         "• Закрепите аккаунт в Настройках или через <code>/link логин пароль</code>, чтобы входить без пароля по 1 кнопке, подтверждать вход с другого устройства по кнопке «🔐 Ввести код для входа» и получать уведомления о входах.\n"
         "• Чтобы открепить аккаунт от Telegram: <code>/unlink</code>\n"
@@ -2223,12 +2223,12 @@ def handle_gram_shop_command(message: types.Message) -> None:
             user_states[message.from_user.id] = {"step": "WAIT_LOGIN"}
         bot.send_message(
             message.chat.id,
-            "Сначала укажите ваш логин (<code>@login</code>) из приложения GDZgo:",
+            "Сначала укажите ваш логин (<code>@login</code>) из приложения GDZai:",
             parse_mode="HTML",
         )
         return
     if gdz_user["ban_flag"]:
-        bot.send_message(message.chat.id, "⛔ Этот аккаунт GDZgo заблокирован.")
+        bot.send_message(message.chat.id, "⛔ Этот аккаунт GDZai заблокирован.")
         return
     if (message.text or "").strip().lower().startswith("/gram"):
         send_gram_shop_categories(message.chat.id, gdz_user)
@@ -2247,7 +2247,7 @@ def handle_link_command(message: types.Message) -> None:
     if len(parts) < 3:
         bot.send_message(
             message.chat.id,
-            "Чтобы закрепить аккаунт GDZgo за вашим Telegram (для входа без пароля и уведомлений о входах), отправьте:\n"
+            "Чтобы закрепить аккаунт GDZai за вашим Telegram (для входа без пароля и уведомлений о входах), отправьте:\n"
             "<code>/link ваш_логин ваш_пароль</code>",
             parse_mode="HTML",
         )
@@ -2272,10 +2272,10 @@ def handle_link_command(message: types.Message) -> None:
             )
             u_row = cur.fetchone()
             if not u_row or not verify_gdz_password(pass_in, str(u_row.get("cipher_key") or "")):
-                bot.send_message(message.chat.id, "❌ Неверный логин или пароль аккаунта GDZgo.")
+                bot.send_message(message.chat.id, "❌ Неверный логин или пароль аккаунта GDZai.")
                 return
             if u_row.get("ban_flag"):
-                bot.send_message(message.chat.id, "⛔ Этот аккаунт заблокирован в GDZgo.")
+                bot.send_message(message.chat.id, "⛔ Этот аккаунт заблокирован в GDZai.")
                 return
             target_uid = int(u_row["rec_uid"])
             cur.execute(
@@ -2330,7 +2330,7 @@ def handle_unlink_command(message: types.Message) -> None:
             )
     bot.send_message(
         message.chat.id,
-        "🔓 Закрепление аккаунта GDZgo за вашим Telegram снято.",
+        "🔓 Закрепление аккаунта GDZai за вашим Telegram снято.",
         reply_markup=main_menu_markup(),
     )
 
@@ -2402,12 +2402,12 @@ def handle_callback(call: types.CallbackQuery) -> None:
             bot.send_message(
                 chat_id,
                 f"✅ <b>Вход в аккаунт <code>@{html.escape(u_login_str)}</code> подтверждён!</b>\n"
-                "Вернитесь в приложение GDZgo — авторизация завершится автоматически.",
+                "Вернитесь в приложение GDZai — авторизация завершится автоматически.",
                 parse_mode="HTML",
                 reply_markup=main_menu_markup(u_login_str),
             )
         elif status_res == "banned":
-            bot.answer_callback_query(call.id, "⛔ Этот аккаунт GDZgo заблокирован", show_alert=True)
+            bot.answer_callback_query(call.id, "⛔ Этот аккаунт GDZai заблокирован", show_alert=True)
         elif status_res == "auth_disabled":
             bot.answer_callback_query(call.id, "⛔ Вход через Telegram отключён администратором", show_alert=True)
         elif status_res == "wrong_tg":
@@ -2443,7 +2443,7 @@ def handle_callback(call: types.CallbackQuery) -> None:
                 bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
             except Exception:
                 pass
-            bot.send_message(chat_id, "❌ <b>Запрос на вход в GDZgo отклонён.</b>", parse_mode="HTML")
+            bot.send_message(chat_id, "❌ <b>Запрос на вход в GDZai отклонён.</b>", parse_mode="HTML")
         return
 
     if data.startswith("cancel_order:"):
@@ -2483,7 +2483,7 @@ def handle_callback(call: types.CallbackQuery) -> None:
         bot.answer_callback_query(call.id)
         bot.send_message(
             chat_id,
-            "Введите ваш логин (<code>@login</code>) из приложения GDZgo:",
+            "Введите ваш логин (<code>@login</code>) из приложения GDZai:",
             parse_mode="HTML",
         )
         return
@@ -2496,12 +2496,12 @@ def handle_callback(call: types.CallbackQuery) -> None:
                 user_states[call.from_user.id] = {"step": "WAIT_LOGIN"}
             bot.send_message(
                 chat_id,
-                "Сначала укажите ваш логин (<code>@login</code>) из приложения GDZgo:",
+                "Сначала укажите ваш логин (<code>@login</code>) из приложения GDZai:",
                 parse_mode="HTML",
             )
             return
         if gdz_user["ban_flag"]:
-            bot.send_message(chat_id, "⛔ Этот аккаунт GDZgo заблокирован.")
+            bot.send_message(chat_id, "⛔ Этот аккаунт GDZai заблокирован.")
             return
         send_shop_categories(chat_id, gdz_user)
         return
@@ -2511,7 +2511,7 @@ def handle_callback(call: types.CallbackQuery) -> None:
         if not bound_u:
             bot.answer_callback_query(
                 call.id,
-                "Сначала закрепите аккаунт GDZgo в настройках или через вход по Telegram",
+                "Сначала закрепите аккаунт GDZai в настройках или через вход по Telegram",
                 show_alert=True,
             )
             return
@@ -2579,12 +2579,6 @@ def handle_callback(call: types.CallbackQuery) -> None:
         kb = types.InlineKeyboardMarkup(row_width=1)
         kb.add(
             types.InlineKeyboardButton(
-                text=f"{'🔔' if cur_chats else '🔕'} Чаты: {'Включены' if cur_chats else 'Отключены'}",
-                callback_data="notif:toggle_chats",
-            )
-        )
-        kb.add(
-            types.InlineKeyboardButton(
                 text=f"{'🔔' if cur_supp else '🔕'} {'Жалобы и статусы' if is_staff_support else 'Статус моих жалоб'}: {'Включены' if cur_supp else 'Отключены'}",
                 callback_data="notif:toggle_support",
             )
@@ -2598,7 +2592,6 @@ def handle_callback(call: types.CallbackQuery) -> None:
         msg_txt = (
             f"🔔 <b>Настройки уведомлений в Telegram</b>\n"
             f"Аккаунт: <code>@{html.escape(str(prof['entry_tag']))}</code>\n\n"
-            f"• Чаты: <b>{'Включены' if cur_chats else 'Отключены'}</b>\n"
             f"{supp_line}"
         )
         if call.message and data.startswith("notif:toggle_"):
@@ -2612,7 +2605,7 @@ def handle_callback(call: types.CallbackQuery) -> None:
 
     gdz_user = get_linked_gdz_user(call.from_user.id)
     if not gdz_user:
-        bot.answer_callback_query(call.id, "Сначала привяжите аккаунт GDZgo", show_alert=True)
+        bot.answer_callback_query(call.id, "Сначала привяжите аккаунт GDZai", show_alert=True)
         return
     if gdz_user["ban_flag"]:
         bot.answer_callback_query(call.id, "Аккаунт заблокирован", show_alert=True)
@@ -2635,9 +2628,9 @@ def handle_callback(call: types.CallbackQuery) -> None:
         kb.add(types.InlineKeyboardButton(text="⬅️ Назад в магазин", callback_data="shop:menu"))
         bot.send_message(
             chat_id,
-            "👑 <b>Что даёт GDZgo Premium:</b>\n\n"
-            "1️⃣ <b>Доступ к ответам с пометкой Premium</b> — открывайте закрытые материалы и решения сразу без траты монет.\n"
-            "2️⃣ <b>Цветной ник</b> — выбирайте двухцветный градиент ника в профиле и чатах.\n"
+            "👑 <b>Что даёт GDZai Premium:</b>\n\n"
+            "1️⃣ <b>Расширенный лимит ИИ-токенов</b> — увеличенный ежемесячный лимит токенов для общения с ИИ и выбора продвинутых моделей.\n"
+            "2️⃣ <b>Цветной ник</b> — выбирайте двухцветный градиент ника в профиле.\n"
             "3️⃣ <b>+3 монеты каждый день</b> — при нахождении в приложении от 3 минут в день.\n"
             "4️⃣ <b>Приоритетный ответ в жалобах</b> — ваши обращения всегда в самом верху списка с красной меткой <b>!</b>.",
             parse_mode="HTML",
@@ -2965,7 +2958,7 @@ def handle_callback(call: types.CallbackQuery) -> None:
             bot.send_message(
                 chat_id,
                 f"✅ <b>Оплата GRAM подтверждена!</b>\n{html.escape(describe_gram_order(ord_row))}\n"
-                f"Аккаунт GDZgo: <code>@{html.escape(str(gdz_user['entry_tag']))}</code>",
+                f"Аккаунт GDZai: <code>@{html.escape(str(gdz_user['entry_tag']))}</code>",
                 parse_mode="HTML",
                 reply_markup=main_menu_markup(str(gdz_user["entry_tag"])),
             )
@@ -2988,7 +2981,7 @@ def handle_callback(call: types.CallbackQuery) -> None:
             bot.send_message(
                 chat_id,
                 f"✅ <b>Sandbox-оплата GRAM выполнена!</b>\n{html.escape(describe_gram_order(ord_row))}\n"
-                f"Аккаунт GDZgo: <code>@{html.escape(str(gdz_user['entry_tag']))}</code>",
+                f"Аккаунт GDZai: <code>@{html.escape(str(gdz_user['entry_tag']))}</code>",
                 parse_mode="HTML",
                 reply_markup=main_menu_markup(str(gdz_user["entry_tag"])),
             )
@@ -3069,7 +3062,7 @@ def handle_text(message: types.Message) -> None:
                 user_states.pop(uid, None)
             u_login_str = str(u_row.get("entry_tag") or "")
             dev_str = html.escape(str((req_row or {}).get("device_model") or "Устройство"))
-            src_str = html.escape(str((req_row or {}).get("source_app") or "GDZgo"))
+            src_str = html.escape(str((req_row or {}).get("source_app") or "GDZai"))
             title_line = (
                 f"🔗 <b>Аккаунт <code>@{html.escape(u_login_str)}</code> закреплён за вашим Telegram!</b>"
                 if status_res == "ok_bind"
@@ -3079,7 +3072,7 @@ def handle_text(message: types.Message) -> None:
                 message.chat.id,
                 f"{title_line}\n\n"
                 f"📱 Устройство: <b>{dev_str}</b> ({src_str})\n"
-                f"Теперь устройство автоматически войдёт в приложение GDZgo!",
+                f"Теперь устройство автоматически войдёт в приложение GDZai!",
                 parse_mode="HTML",
                 reply_markup=main_menu_markup(u_login_str),
             )
@@ -3088,7 +3081,7 @@ def handle_text(message: types.Message) -> None:
                 user_states.pop(uid, None)
             bot.send_message(
                 message.chat.id,
-                "🔗 <b>К вашему Telegram ещё не привязан аккаунт GDZgo.</b>\n"
+                "🔗 <b>К вашему Telegram ещё не привязан аккаунт GDZai.</b>\n"
                 "Сначала закрепите аккаунт через <code>/link ваш_логин ваш_пароль</code> или в Настройках приложения.",
                 parse_mode="HTML",
                 reply_markup=main_menu_markup(),
@@ -3098,7 +3091,7 @@ def handle_text(message: types.Message) -> None:
                 user_states.pop(uid, None)
             bot.send_message(
                 message.chat.id,
-                "⛔ Этот аккаунт GDZgo заблокирован.",
+                "⛔ Этот аккаунт GDZai заблокирован.",
                 reply_markup=main_menu_markup(),
             )
         elif status_res == "auth_disabled":
@@ -3142,13 +3135,13 @@ def handle_text(message: types.Message) -> None:
         if not gdz_user:
             bot.send_message(
                 message.chat.id,
-                "Пользователь с таким логином в GDZgo не найден. Проверьте логин и попробуйте ещё раз:",
+                "Пользователь с таким логином в GDZai не найден. Проверьте логин и попробуйте ещё раз:",
             )
             return
         if gdz_user["ban_flag"]:
             with state_lock:
                 user_states.pop(uid, None)
-            bot.send_message(message.chat.id, "⛔ Этот аккаунт заблокирован в GDZgo.")
+            bot.send_message(message.chat.id, "⛔ Этот аккаунт заблокирован в GDZai.")
             return
         with state_lock:
             user_states.pop(uid, None)
@@ -3173,7 +3166,7 @@ def handle_text(message: types.Message) -> None:
             user_states.pop(uid, None)
         gdz_user = get_linked_gdz_user(uid)
         if not gdz_user:
-            bot.send_message(message.chat.id, "Сначала привяжите аккаунт GDZgo через /start")
+            bot.send_message(message.chat.id, "Сначала привяжите аккаунт GDZai через /start")
             return
         if get_feature_flags()["pay_stars_disabled_tg"]:
             bot.send_message(message.chat.id, "⛔ Оплата через Telegram Stars в Telegram отключена администратором.")
@@ -3203,7 +3196,7 @@ def handle_text(message: types.Message) -> None:
             user_states.pop(uid, None)
         gdz_user = get_linked_gdz_user(uid)
         if not gdz_user:
-            bot.send_message(message.chat.id, "Сначала привяжите аккаунт GDZgo через /start")
+            bot.send_message(message.chat.id, "Сначала привяжите аккаунт GDZai через /start")
             return
         ord_g, err = create_gram_order_for_tg_buyer(gdz_user, "COINS", coins_amount=c_amt)
         if err or not ord_g:
@@ -3247,7 +3240,7 @@ def handle_text(message: types.Message) -> None:
     linked = get_linked_gdz_user(uid)
     bot.send_message(
         message.chat.id,
-        "Используйте кнопки меню или перейдите по кнопке оплаты в приложении GDZgo.",
+        "Используйте кнопки меню или перейдите по кнопке оплаты в приложении GDZai.",
         reply_markup=main_menu_markup(str(linked["entry_tag"]) if linked else ""),
     )
 
@@ -3440,7 +3433,7 @@ def handle_successful_payment(message: types.Message) -> None:
     bot.send_message(
         message.chat.id,
         f"✅ <b>Оплата прошла успешно!</b>\n{summary_text}\n"
-        f"Аккаунт GDZgo: <code>@{html.escape(str(order.get('buyer_login') or ''))}</code>",
+        f"Аккаунт GDZai: <code>@{html.escape(str(order.get('buyer_login') or ''))}</code>",
         parse_mode="HTML",
         reply_markup=main_menu_markup(str(order.get("buyer_login") or "")),
     )
@@ -3541,12 +3534,12 @@ def login_alerts_worker() -> None:
                 u_login = html.escape(str(al.get("user_login") or ""))
                 ev = str(al.get("event_kind") or "ВХОД").upper()
                 dev = html.escape(str(al.get("device_model") or "Устройство"))
-                src = html.escape(str(al.get("source_app") or "GDZgo"))
+                src = html.escape(str(al.get("source_app") or "GDZai"))
                 t_msk = html.escape(str(al.get("event_time_msk") or now_msk_alert_str()))
                 title = (
-                    "🆕 <b>Регистрация в GDZgo</b>"
+                    "🆕 <b>Регистрация в GDZai</b>"
                     if ("РЕГ" in ev or "REG" in ev)
-                    else "🔐 <b>Вход в аккаунт GDZgo</b>"
+                    else "🔐 <b>Вход в аккаунт GDZai</b>"
                 )
                 txt = (
                     f"{title}\n\n"
@@ -3597,7 +3590,6 @@ def realtime_notifications_worker() -> None:
         try:
             support_deliveries: list[tuple[int, int]] = []
             author_status_deliveries: list[tuple[int, int, str]] = []
-            chat_deliveries: list[tuple[int, str]] = []
             with db_connect() as conn:
                 with conn.transaction():
                     with conn.cursor() as cur:
@@ -3605,7 +3597,7 @@ def realtime_notifications_worker() -> None:
                             """
                             SELECT state_key, last_id, COALESCE(payload_json, '') AS payload_json
                             FROM banka_bot_notify_state
-                            WHERE state_key IN ('support_last_id', 'chat_last_id', 'author_ticket_statuses')
+                            WHERE state_key IN ('support_last_id', 'author_ticket_statuses')
                             FOR UPDATE;
                             """
                         )
@@ -3625,21 +3617,6 @@ def realtime_notifications_worker() -> None:
                             last_sup = init_sup
                         else:
                             last_sup = int(state_rows["support_last_id"]["last_id"] or 0)
-
-                        if "chat_last_id" not in state_rows:
-                            cur.execute("SELECT COALESCE(MAX(msg_uid), 0) AS mx FROM banka_chat_messages;")
-                            init_chat = int((cur.fetchone() or {}).get("mx") or 0)
-                            cur.execute(
-                                """
-                                INSERT INTO banka_bot_notify_state (state_key, last_id, payload_json)
-                                VALUES ('chat_last_id', %s, '')
-                                ON CONFLICT (state_key) DO NOTHING;
-                                """,
-                                (init_chat,),
-                            )
-                            last_chat = init_chat
-                        else:
-                            last_chat = int(state_rows["chat_last_id"]["last_id"] or 0)
 
                         cur.execute(
                             """
@@ -3749,76 +3726,6 @@ def realtime_notifications_worker() -> None:
                                 (max_sup,),
                             )
 
-                        cur.execute(
-                            """
-                            SELECT
-                                s.tg_user_id,
-                                s.room_uid,
-                                s.room_kind,
-                                MAX(s.msg_uid) AS max_msg_uid,
-                                MAX(s.chat_title) AS chat_title
-                            FROM (
-                                SELECT
-                                    COALESCE(
-                                        NULLIF(u.tg_user_id, 0),
-                                        COALESCE((
-                                            SELECT MAX(NULLIF(bu.tg_user_id, 0))
-                                            FROM banka_bot_users bu
-                                            WHERE COALESCE(NULLIF(bu.linked_gdz_uid, 0), NULLIF(bu.gdz_user_id, 0), 0) = u.rec_uid
-                                        ), 0)
-                                    ) AS tg_user_id,
-                                    m.room_uid,
-                                    UPPER(COALESCE(r.kind_tag, 'DIRECT')) AS room_kind,
-                                    m.msg_uid,
-                                    CASE
-                                        WHEN UPPER(COALESCE(r.kind_tag, 'DIRECT')) IN ('DIRECT', 'DM')
-                                            THEN COALESCE(NULLIF(TRIM(COALESCE(su.title_first, '') || ' ' || COALESCE(su.title_last, '')), ''), su.entry_tag, 'Личный чат')
-                                        ELSE COALESCE(NULLIF(r.title_txt, ''), 'Групповой чат')
-                                    END AS chat_title
-                                FROM banka_chat_messages m
-                                INNER JOIN banka_chat_rooms r ON r.room_uid = m.room_uid
-                                INNER JOIN banka_chat_members cm
-                                    ON cm.room_uid = m.room_uid
-                                   AND cm.member_uid <> m.sender_uid
-                                   AND COALESCE(cm.is_ghost_member, FALSE) = FALSE
-                                   AND COALESCE(cm.is_banned_in_group, FALSE) = FALSE
-                                INNER JOIN banka_profiles_vault u
-                                    ON u.rec_uid = cm.member_uid
-                                   AND COALESCE(u.ban_flag, FALSE) = FALSE
-                                   AND COALESCE(u.notify_chats_tg, TRUE) = TRUE
-                                LEFT JOIN banka_profiles_vault su ON su.rec_uid = m.sender_uid
-                                WHERE m.msg_uid > %s
-                                  AND COALESCE(m.is_deleted, FALSE) = FALSE
-                                  AND NOT EXISTS (
-                                      SELECT 1 FROM banka_user_blocks b
-                                      WHERE b.blocker_uid = u.rec_uid AND b.blocked_uid = m.sender_uid
-                                  )
-                            ) s
-                            WHERE s.tg_user_id > 0
-                            GROUP BY s.tg_user_id, s.room_uid, s.room_kind
-                            ORDER BY MAX(s.msg_uid) ASC
-                            LIMIT 60;
-                            """,
-                            (last_chat,),
-                        )
-                        new_chat_rows = cur.fetchall()
-                        cur.execute(
-                            "SELECT COALESCE(MAX(msg_uid), %s) AS mx FROM banka_chat_messages WHERE msg_uid > %s;",
-                            (last_chat, last_chat),
-                        )
-                        max_chat = int((cur.fetchone() or {}).get("mx") or last_chat)
-                        if max_chat > last_chat:
-                            cur.execute(
-                                "UPDATE banka_bot_notify_state SET last_id = %s WHERE state_key = 'chat_last_id';",
-                                (max_chat,),
-                            )
-                        for cr in new_chat_rows:
-                            tg_rec = int(cr.get("tg_user_id") or 0)
-                            title = str(cr.get("chat_title") or "Чат").strip() or "Чат"
-                            r_kind = str(cr.get("room_kind") or "DIRECT").upper()
-                            if tg_rec > 0:
-                                chat_deliveries.append((tg_rec, title, r_kind))
-
             for tg_rec, unrev_cnt in support_deliveries:
                 try:
                     kb_s = types.InlineKeyboardMarkup(row_width=1)
@@ -3853,23 +3760,6 @@ def realtime_notifications_worker() -> None:
                     bot.send_message(tg_author, msg_a, reply_markup=kb_a)
                 except Exception as send_err:
                     print(f"realtime author status notify failed (tg={tg_author}): {send_err}")
-
-            for tg_rec, chat_title, r_kind in chat_deliveries:
-                try:
-                    kb_c = types.InlineKeyboardMarkup(row_width=1)
-                    kb_c.add(
-                        types.InlineKeyboardButton(
-                            text="🔕 Откл. уведомления чатов",
-                            callback_data="notif:mute_chats",
-                        )
-                    )
-                    if r_kind in ("DIRECT", "DM"):
-                        msg_c = f"💬 Новое сообщение в ЛС от {chat_title}"
-                    else:
-                        msg_c = f"💬 Новое сообщение в чате: {chat_title}"
-                    bot.send_message(tg_rec, msg_c, reply_markup=kb_c)
-                except Exception as send_err:
-                    print(f"realtime chat notify failed (tg={tg_rec}): {send_err}")
         except Exception as err:
             print(f"realtime_notifications_worker error: {err}")
         time.sleep(2.5)
@@ -3910,7 +3800,7 @@ HTML_PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>GDZgo Bot — Портал и Админ-панель</title>
+<title>GDZai Bot — Портал и Админ-панель</title>
 <style>
   :root {
     --bg: #070b14;
@@ -4019,7 +3909,7 @@ HTML_PAGE = r"""<!doctype html>
 <div class="wrap">
   <div class="topbar">
     <div class="brand">
-      <span>⭐ GDZgo Bot</span>
+      <span>⭐ GDZai Bot</span>
       <span id="routeBadge" class="pill">Портал</span>
     </div>
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
@@ -4341,12 +4231,12 @@ async function renderUsers() {
   const card = el("div", null, "card");
   card.appendChild(el("h3", `Пользователи бота (${cachedUsers.length})`, null));
   const search = el("input");
-  search.placeholder = "Поиск по нику в GDZgo, Telegram @username, имени или TG ID...";
+  search.placeholder = "Поиск по нику в GDZai, Telegram @username, имени или TG ID...";
   card.appendChild(search);
 
   const tw = el("div", null, "table-wrap");
   const tbl = el("table");
-  tbl.innerHTML = "<thead><tr><th>Telegram</th><th>Аккаунт GDZgo</th><th>Потрачено ⭐</th><th>Сделок</th><th>Последний визит</th><th>Действия</th></tr></thead>";
+  tbl.innerHTML = "<thead><tr><th>Telegram</th><th>Аккаунт GDZai</th><th>Потрачено ⭐</th><th>Сделок</th><th>Последний визит</th><th>Действия</th></tr></thead>";
   const tb = el("tbody");
 
   function drawRows(q) {
@@ -4405,7 +4295,7 @@ async function openUserModal(u) {
     body.innerHTML = "";
     const info = el("div", null, "card");
     info.appendChild(el("div", `Telegram ID: ${u.tg_user_id} | Ник: ${u.tg_username ? "@" + u.tg_username : "—"}`));
-    info.appendChild(el("div", `Ник в GDZgo: ${u.gdz_login ? "@" + u.gdz_login : "Не привязан"} · Имя: ${u.gdz_full_name || "—"}`));
+    info.appendChild(el("div", `Ник в GDZai: ${u.gdz_login ? "@" + u.gdz_login : "Не привязан"} · Имя: ${u.gdz_full_name || "—"}`));
     info.appendChild(el("div", `Всего потрачено: ⭐ ${u.total_stars_spent} (${u.paid_orders_count} оплат)`));
     if (u.gdz_login) {
       info.appendChild(el("div", `Баланс монет: ${u.gdz_coins} · Premium: ${u.gdz_vip ? "Активен" : "Нет"}`, "muted"));
@@ -4465,7 +4355,7 @@ async function renderOrders() {
   card.appendChild(el("h3", "Последние заказы Telegram Stars (до 150)", null));
   const tw = el("div", null, "table-wrap");
   const tbl = el("table");
-  tbl.innerHTML = "<thead><tr><th>ID</th><th>Время (МСК)</th><th>GDZgo / TG</th><th>Товар</th><th>⭐</th><th>Статус</th><th></th></tr></thead>";
+  tbl.innerHTML = "<thead><tr><th>ID</th><th>Время (МСК)</th><th>GDZai / TG</th><th>Товар</th><th>⭐</th><th>Статус</th><th></th></tr></thead>";
   const tb = el("tbody");
   for (const o of (d.orders || [])) {
     const tr = el("tr");
@@ -4514,7 +4404,7 @@ async function renderMessages() {
       opt0.value = "";
       sel.appendChild(opt0);
       for (const u of usersList) {
-        const op = el("option", `${u.tg_username ? "@" + u.tg_username : u.first_name || "User"} (GDZgo: @${u.gdz_login || "—"}) · ID ${u.tg_user_id}`);
+        const op = el("option", `${u.tg_username ? "@" + u.tg_username : u.first_name || "User"} (GDZai: @${u.gdz_login || "—"}) · ID ${u.tg_user_id}`);
         op.value = String(u.tg_user_id);
         sel.appendChild(op);
       }
@@ -4782,7 +4672,7 @@ class PortalHandler(BaseHTTPRequestHandler):
             origin = self._request_origin()
             manifest = json.dumps({
                 "url": origin,
-                "name": "GDZgo",
+                "name": "GDZai",
                 "iconUrl": f"{origin}/tonconnect-icon.png",
             }, ensure_ascii=False).encode("utf-8")
             self._send_bytes(200, "application/json; charset=utf-8", manifest, cors=True)
@@ -4810,7 +4700,7 @@ class PortalHandler(BaseHTTPRequestHandler):
             )
             page_html = f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Оплата в Gram Wallet — GDZgo</title>
+<title>Оплата в Gram Wallet — GDZai</title>
 <style>
 body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:18px;background:#070b14;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}}
 .card{{width:100%;max-width:440px;background:#0f172a;border:1px solid rgba(56,189,248,.35);border-radius:20px;padding:22px;box-shadow:0 16px 40px rgba(0,0,0,.45)}}
@@ -4898,7 +4788,7 @@ setTimeout(launch, 120);
             item_title = describe_gram_order(ord_row)
             page_html = f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"/>
-<title>Оплата GRAM через @wallet — GDZgo</title>
+<title>Оплата GRAM через @wallet — GDZai</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script src="https://unpkg.com/@tonconnect/ui@2.0.9/dist/tonconnect-ui.min.js"></script>
 <style>
@@ -5020,7 +4910,7 @@ async function checkOrderStatus(silent) {{
     if (d.paid) {{
       ALREADY_PAID = true;
       if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
-      setStatus('✅ Оплата подтверждена! Покупка уже активирована на вашем аккаунте GDZgo.');
+      setStatus('✅ Оплата подтверждена! Покупка уже активирована на вашем аккаунте GDZai.');
       if (tg) {{ try {{ tg.showAlert('✅ Оплата GRAM подтверждена!'); }} catch(e){{}} }}
       return;
     }}
@@ -5131,7 +5021,7 @@ if (!ALREADY_PAID && !IS_SANDBOX) {{
             kind_names = {
                 "PREMIUM_10": "Premium 10 дней",
                 "PREMIUM_30": "Premium 30 дней",
-                "COINS": "Монеты GDZgo",
+                "COINS": "Монеты GDZai",
                 "BACKGROUND": "Фоны профиля",
             }
             self._send_json(
@@ -5362,7 +5252,7 @@ if (!ALREADY_PAID && !IS_SANDBOX) {{
                         bot.send_message(
                             tg_target,
                             f"✅ <b>Оплата GRAM подтверждена!</b>\n{html.escape(describe_gram_order(ord_row))}\n"
-                            f"Аккаунт GDZgo: <code>@{html.escape(str(ord_row.get('buyer_login') or ''))}</code>",
+                            f"Аккаунт GDZai: <code>@{html.escape(str(ord_row.get('buyer_login') or ''))}</code>",
                             parse_mode="HTML",
                         )
                     except Exception:
@@ -5387,7 +5277,7 @@ if (!ALREADY_PAID && !IS_SANDBOX) {{
                         bot.send_message(
                             tg_target,
                             f"✅ <b>Sandbox-оплата GRAM выполнена!</b>\n{html.escape(describe_gram_order(ord_row))}\n"
-                            f"Аккаунт GDZgo: <code>@{html.escape(str(ord_row.get('buyer_login') or ''))}</code>",
+                            f"Аккаунт GDZai: <code>@{html.escape(str(ord_row.get('buyer_login') or ''))}</code>",
                             parse_mode="HTML",
                         )
                     except Exception:
