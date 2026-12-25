@@ -303,9 +303,11 @@ def init_bot_tables() -> None:
                 BEGIN
                     IF to_regclass('banka_profiles_vault') IS NOT NULL THEN
                         ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS tg_user_id BIGINT NULL;
+                        ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS subscription_tier VARCHAR(16) DEFAULT 'NONE';
                         CREATE INDEX IF NOT EXISTS idx_banka_profiles_tg ON banka_profiles_vault (tg_user_id);
                     END IF;
                     IF to_regclass('banka_system_config') IS NOT NULL THEN
+                        ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS bg_tab_disabled BOOLEAN DEFAULT FALSE;
                         ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS tg_auth_disabled_apk BOOLEAN DEFAULT FALSE;
                         ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS tg_auth_disabled_miniapp BOOLEAN DEFAULT FALSE;
                         ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_coins_disabled_apk BOOLEAN DEFAULT FALSE;
@@ -314,6 +316,12 @@ def init_bot_tables() -> None:
                         ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_gram_disabled_tg BOOLEAN DEFAULT FALSE;
                         ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_stars_disabled_apk BOOLEAN DEFAULT FALSE;
                         ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_stars_disabled_tg BOOLEAN DEFAULT FALSE;
+                    END IF;
+                    IF to_regclass('banka_stars_orders') IS NOT NULL THEN
+                        ALTER TABLE banka_stars_orders ADD COLUMN IF NOT EXISTS plan_tier VARCHAR(16) DEFAULT 'ULTRA';
+                    END IF;
+                    IF to_regclass('banka_crypto_orders') IS NOT NULL THEN
+                        ALTER TABLE banka_crypto_orders ADD COLUMN IF NOT EXISTS plan_tier VARCHAR(16) DEFAULT 'ULTRA';
                     END IF;
                     IF to_regclass('public.banka_profiles_vault') IS NOT NULL THEN
                         ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS notify_support_app BOOLEAN DEFAULT TRUE;
@@ -561,6 +569,7 @@ def get_feature_flags(cur: psycopg.Cursor | None = None) -> dict[str, bool]:
         "pay_gram_disabled_tg": False,
         "pay_stars_disabled_apk": False,
         "pay_stars_disabled_tg": False,
+        "bg_tab_disabled": False,
     }
     sql = """
         SELECT COALESCE(tg_auth_disabled_apk, FALSE) AS tg_auth_disabled_apk,
@@ -570,7 +579,8 @@ def get_feature_flags(cur: psycopg.Cursor | None = None) -> dict[str, bool]:
                COALESCE(pay_gram_disabled_apk, FALSE) AS pay_gram_disabled_apk,
                COALESCE(pay_gram_disabled_tg, FALSE) AS pay_gram_disabled_tg,
                COALESCE(pay_stars_disabled_apk, FALSE) AS pay_stars_disabled_apk,
-               COALESCE(pay_stars_disabled_tg, FALSE) AS pay_stars_disabled_tg
+               COALESCE(pay_stars_disabled_tg, FALSE) AS pay_stars_disabled_tg,
+               COALESCE(bg_tab_disabled, FALSE) AS bg_tab_disabled
         FROM banka_system_config
         WHERE cfg_uid = 1;
     """
@@ -725,6 +735,18 @@ def get_runtime_gram_pricing() -> dict[str, Any]:
     }
 
 
+def resolve_plan_tier(item_kind: str, explicit_tier: Any = None) -> str:
+    t = str(explicit_tier or "").strip().upper()
+    if t == "PLUS":
+        return "PLUS"
+    if t in ("ULTRA", "PREMIUM"):
+        return "ULTRA"
+    k = str(item_kind or "").strip().upper()
+    if k.startswith("PLUS"):
+        return "PLUS"
+    return "ULTRA"
+
+
 def describe_gram_order(row: dict[str, Any]) -> str:
     kind = str(row.get("order_kind") or "PREMIUM").upper()
     if kind == "COINS":
@@ -733,7 +755,8 @@ def describe_gram_order(row: dict[str, Any]) -> str:
         bg_title = str(row.get("bg_title") or f"Фон #{int(row.get('target_bg_id') or 0)}")
         return f"🎨 Фон «{bg_title}»"
     days = max(1, int(row.get("plan_days") or 30))
-    return f"👑 GDZai Premium ({days} дн.)"
+    tier_lbl = "Plus" if resolve_plan_tier(kind, row.get("plan_tier")) == "PLUS" else "Ultra"
+    return f"👑 GDZai {tier_lbl} ({days} дн.)"
 
 
 def create_gram_order_for_tg_buyer(
@@ -742,6 +765,7 @@ def create_gram_order_for_tg_buyer(
     plan_days: int = 0,
     coins_amount: int = 0,
     target_bg_id: int = 0,
+    plan_tier: str = "",
 ) -> tuple[dict[str, Any] | None, str | None]:
     buyer_uid = int(gdz_user["rec_uid"])
     clean_kind = order_kind.upper()
@@ -761,7 +785,8 @@ def create_gram_order_for_tg_buyer(
                     cpr = DEFAULT_COINS_PER_RUB
                 disc = max(0, min(99, int(cfg.get("prem_discount_pct") or 0)))
 
-                safe_days = 10 if plan_days == 10 else 30
+                safe_days = plan_days if plan_days in (10, 30, 90, 180) else 30
+                resolved_tier = resolve_plan_tier(clean_kind, plan_tier) if plan_tier else "ULTRA"
                 safe_coins = 0
                 safe_bg = 0
                 bg_title = ""
@@ -807,8 +832,8 @@ def create_gram_order_for_tg_buyer(
                     )
                 else:
                     cur.execute(
-                        "SELECT * FROM banka_crypto_orders WHERE buyer_uid=%s AND COALESCE(payment_request_id,0)=0 AND COALESCE(order_kind,'PREMIUM')=%s AND plan_days=%s AND COALESCE(is_sandbox,FALSE)=%s AND status_tag='PENDING' ORDER BY order_uid DESC LIMIT 1;",
-                        (buyer_uid, clean_kind, safe_days, is_sandbox),
+                        "SELECT * FROM banka_crypto_orders WHERE buyer_uid=%s AND COALESCE(payment_request_id,0)=0 AND COALESCE(order_kind,'PREMIUM')=%s AND plan_days=%s AND COALESCE(plan_tier,'ULTRA')=%s AND COALESCE(is_sandbox,FALSE)=%s AND status_tag='PENDING' ORDER BY order_uid DESC LIMIT 1;",
+                        (buyer_uid, clean_kind, safe_days, resolved_tier, is_sandbox),
                     )
                 existing = cur.fetchone()
                 if existing:
@@ -864,13 +889,13 @@ def create_gram_order_for_tg_buyer(
                 cur.execute(
                     """
                     INSERT INTO banka_crypto_orders
-                        (buyer_uid, beneficiary_uid, payment_request_id, plan_days, order_kind, coins_amount, target_bg_id,
+                        (buyer_uid, beneficiary_uid, payment_request_id, plan_days, plan_tier, order_kind, coins_amount, target_bg_id,
                          wallet_addr, amount_gram_nano, expected_rub, discount_pct, memo_tag, status_tag, is_sandbox, created_ms, expires_ms)
-                    VALUES (%s, %s, 0, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', %s, %s, %s)
+                    VALUES (%s, %s, 0, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', %s, %s, %s)
                     RETURNING *;
                     """,
                     (
-                        buyer_uid, buyer_uid, safe_days, clean_kind, safe_coins, safe_bg,
+                        buyer_uid, buyer_uid, safe_days, resolved_tier, clean_kind, safe_coins, safe_bg,
                         wallet, unique_nano, exp_rub, disc, unique_memo, is_sandbox, ms_now, expires_ms,
                     ),
                 )
@@ -1088,6 +1113,8 @@ def fulfill_crypto_order_sync(order_id: int, tx_hash: str, sender_addr: str) -> 
                         issuer_lbl,
                     )
                 else:
+                    plan_tier = resolve_plan_tier(kind, ord_row.get("plan_tier"))
+                    tier_lbl = "Plus" if plan_tier == "PLUS" else "Ultra"
                     cur.execute("SELECT rec_uid, premium_until_ms, vip_flag, referred_by_uid, entry_tag, title_first, title_last FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE;", (target_uid,))
                     tu = cur.fetchone()
                     if tu:
@@ -1099,13 +1126,13 @@ def fulfill_crypto_order_sync(order_id: int, tx_hash: str, sender_addr: str) -> 
                         else:
                             base_ms = int(cur_u) if (cur_u is not None and int(cur_u) > ms_now) else ms_now
                             next_ms = base_ms + days * 86_400_000
-                        cur.execute("UPDATE banka_profiles_vault SET vip_flag=TRUE, premium_until_ms=%s WHERE rec_uid=%s;", (next_ms, target_uid))
+                        cur.execute("UPDATE banka_profiles_vault SET vip_flag=TRUE, subscription_tier=%s, premium_until_ms=%s WHERE rec_uid=%s;", (plan_tier, next_ms, target_uid))
                         insert_user_notice(
                             cur,
                             target_uid,
                             "PREMIUM_GRANTED",
                             f"Оплата GRAM подтверждена!{sbx_tag}",
-                            f"Поступление {gram_str} GRAM проверено{sbx_tag}. Вам активирован Premium на {days} дней.",
+                            f"Поступление {gram_str} GRAM проверено{sbx_tag}. Вам активирован {tier_lbl} на {days} дней.",
                             issuer_lbl,
                         )
                         inv_uid = tu.get("referred_by_uid")
@@ -1117,7 +1144,7 @@ def fulfill_crypto_order_sync(order_id: int, tx_hash: str, sender_addr: str) -> 
                             )
                             cur.execute(
                                 "INSERT INTO banka_referral_ledger (inviter_uid, referral_uid, reward_type, coins_delta, note_txt) VALUES (%s,%s,'PREMIUM_BONUS',30,%s);",
-                                (inv_id, target_uid, f"Бонус за Premium {days} дн. (GRAM){sbx_tag}"),
+                                (inv_id, target_uid, f"Бонус за {tier_lbl} {days} дн. (GRAM){sbx_tag}"),
                             )
                 cur.execute("SELECT entry_tag, COALESCE(tg_user_id, 0) AS tg_user_id FROM banka_profiles_vault WHERE rec_uid=%s;", (target_uid,))
                 u_info = cur.fetchone() or {}
@@ -1331,9 +1358,10 @@ def describe_order(row: dict[str, Any]) -> tuple[str, str]:
             f"Эксклюзивный фон профиля для аккаунта @{row.get('buyer_login') or 'user'}",
         )
     days = int(row.get("plan_days") or 30)
+    tier_lbl = "Plus" if resolve_plan_tier(kind, row.get("plan_tier")) == "PLUS" else "Ultra"
     return (
-        f"GDZai Premium ({days} дн.)",
-        f"Премиум-доступ на {days} дней для аккаунта @{row.get('buyer_login') or 'user'}",
+        f"GDZai {tier_lbl} ({days} дн.)",
+        f"Подписка GDZai {tier_lbl} на {days} дней для аккаунта @{row.get('buyer_login') or 'user'}",
     )
 
 
@@ -1361,7 +1389,10 @@ def grant_timed_premium_in_tx(
     user_id: int,
     days: int,
     stars_amount: int,
+    plan_tier: str = "ULTRA",
 ) -> None:
+    resolved_tier = "PLUS" if str(plan_tier or "").strip().upper() == "PLUS" else "ULTRA"
+    tier_lbl = "Plus" if resolved_tier == "PLUS" else "Ultra"
     cur.execute(
         "SELECT vip_flag, premium_until_ms FROM banka_profiles_vault WHERE rec_uid = %s FOR UPDATE;",
         (user_id,),
@@ -1381,15 +1412,15 @@ def grant_timed_premium_in_tx(
         new_until = int(base) + int(days) * 86_400_000
 
     cur.execute(
-        "UPDATE banka_profiles_vault SET vip_flag = TRUE, premium_until_ms = %s WHERE rec_uid = %s;",
-        (new_until, user_id),
+        "UPDATE banka_profiles_vault SET vip_flag = TRUE, subscription_tier = %s, premium_until_ms = %s WHERE rec_uid = %s;",
+        (resolved_tier, new_until, user_id),
     )
     insert_user_notice(
         cur,
         user_id,
         "PREMIUM_GRANTED",
         f"Оплата ⭐ {stars_amount} подтверждена!",
-        f"Через Telegram Stars оплачен и активирован Premium на {days} дней.",
+        f"Через Telegram Stars оплачен и активирован {tier_lbl} на {days} дней.",
         "Telegram Stars",
     )
 
@@ -1423,14 +1454,14 @@ def grant_timed_premium_in_tx(
             INSERT INTO banka_referral_ledger (inviter_uid, referral_uid, reward_type, coins_delta, note_txt)
             VALUES (%s, %s, 'PREMIUM_BUY', %s, %s);
             """,
-            (inviter_id, user_id, bonus, f"Покупка Premium: {days} дней за Telegram Stars"),
+            (inviter_id, user_id, bonus, f"Покупка {tier_lbl}: {days} дней за Telegram Stars"),
         )
         insert_user_notice(
             cur,
             inviter_id,
             "REFERRAL_REWARD",
-            f"+{bonus} монет за покупку Premium рефералом",
-            f"Ваш реферал {buyer_label} оформил Premium ({days} дней, Telegram Stars). Вам начислено +{bonus} монет!",
+            f"+{bonus} монет за покупку {tier_lbl} рефералом",
+            f"Ваш реферал {buyer_label} оформил {tier_lbl} ({days} дней, Telegram Stars). Вам начислено +{bonus} монет!",
             "Реферальная программа",
         )
 
@@ -1518,9 +1549,11 @@ def create_order_for_tg_buyer(
     coins_amount: int = 0,
     target_bg_id: int = 0,
     stars_amount: int = 1,
+    plan_tier: str = "",
 ) -> dict[str, Any]:
     buyer_uid = int(gdz_user["rec_uid"])
     buyer_login = str(gdz_user.get("entry_tag") or "").strip()[:100]
+    resolved_tier = resolve_plan_tier(item_kind, plan_tier) if str(item_kind).upper() not in ("COINS", "BACKGROUND") else "ULTRA"
     ts = now_ms()
     with db_connect() as conn:
         with conn.cursor() as cur:
@@ -1544,13 +1577,13 @@ def create_order_for_tg_buyer(
                     """
                     INSERT INTO banka_stars_orders (
                         pay_code, buyer_uid, buyer_login, item_kind,
-                        plan_days, coins_amount, target_bg_id, stars_amount,
+                        plan_days, plan_tier, coins_amount, target_bg_id, stars_amount,
                         status_tag, telegram_user_id, ui_celebrated, created_ms
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', %s, FALSE, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', %s, FALSE, %s)
                     ON CONFLICT (pay_code) DO NOTHING
                     RETURNING order_uid, pay_code, buyer_uid, buyer_login, item_kind,
-                              plan_days, coins_amount, target_bg_id, stars_amount, status_tag;
+                              plan_days, plan_tier, coins_amount, target_bg_id, stars_amount, status_tag;
                     """,
                     (
                         code,
@@ -1558,6 +1591,7 @@ def create_order_for_tg_buyer(
                         buyer_login,
                         item_kind,
                         max(0, int(plan_days)),
+                        resolved_tier,
                         max(0, int(coins_amount)),
                         max(0, int(target_bg_id)),
                         max(1, int(stars_amount)),
@@ -2628,8 +2662,8 @@ def handle_callback(call: types.CallbackQuery) -> None:
         kb.add(types.InlineKeyboardButton(text="⬅️ Назад в магазин", callback_data="shop:menu"))
         bot.send_message(
             chat_id,
-            "👑 <b>Что даёт GDZai Premium:</b>\n\n"
-            "1️⃣ <b>Расширенный лимит ИИ-токенов</b> — увеличенный ежемесячный лимит токенов для общения с ИИ и выбора продвинутых моделей.\n"
+            "👑 <b>Что дают подписки GDZai Plus и Ultra:</b>\n\n"
+            "1️⃣ <b>Расширенный лимит ИИ-токенов и фото</b> — увеличенный ежемесячный лимит токенов для общения с ИИ и доступ к продвинутым моделям (Plus и Ultra настраиваются гибко).\n"
             "2️⃣ <b>Цветной ник</b> — выбирайте двухцветный градиент ника в профиле.\n"
             "3️⃣ <b>+3 монеты каждый день</b> — при нахождении в приложении от 3 минут в день.\n"
             "4️⃣ <b>Приоритетный ответ в жалобах</b> — ваши обращения всегда в самом верху списка с красной меткой <b>!</b>.",
@@ -2709,6 +2743,9 @@ def handle_callback(call: types.CallbackQuery) -> None:
         return
 
     if data == "shop:bgs":
+        if flags.get("bg_tab_disabled") and str(gdz_user.get("rank_badge") or "").upper() != "ADMIN":
+            bot.answer_callback_query(call.id, "⛔ Раздел фонов временно отключён администратором", show_alert=True)
+            return
         bot.answer_callback_query(call.id)
         ts = now_ms()
         with db_connect() as conn:
@@ -2763,6 +2800,9 @@ def handle_callback(call: types.CallbackQuery) -> None:
         return
 
     if data.startswith("buy:bg:"):
+        if flags.get("bg_tab_disabled") and str(gdz_user.get("rank_badge") or "").upper() != "ADMIN":
+            bot.answer_callback_query(call.id, "⛔ Раздел фонов временно отключён администратором", show_alert=True)
+            return
         try:
             bg_uid = int(data.split(":")[2])
         except ValueError:
@@ -2881,6 +2921,9 @@ def handle_callback(call: types.CallbackQuery) -> None:
         return
 
     if data == "shop:gram_bgs":
+        if flags.get("bg_tab_disabled") and str(gdz_user.get("rank_badge") or "").upper() != "ADMIN":
+            bot.answer_callback_query(call.id, "⛔ Раздел фонов временно отключён администратором", show_alert=True)
+            return
         bot.answer_callback_query(call.id)
         gp = get_runtime_gram_pricing()
         ts = now_ms()
@@ -2928,6 +2971,9 @@ def handle_callback(call: types.CallbackQuery) -> None:
         return
 
     if data.startswith("buy:gram:bg:"):
+        if flags.get("bg_tab_disabled") and str(gdz_user.get("rank_badge") or "").upper() != "ADMIN":
+            bot.answer_callback_query(call.id, "⛔ Раздел фонов временно отключён администратором", show_alert=True)
+            return
         try:
             bg_uid = int(data.split(":")[3])
         except Exception:
@@ -3327,8 +3373,8 @@ def handle_successful_payment(message: types.Message) -> None:
                 cur.execute(
                     """
                     SELECT order_uid, pay_code, buyer_uid, buyer_login,
-                           item_kind, plan_days, coins_amount, target_bg_id,
-                           stars_amount, status_tag, telegram_charge_id
+                           item_kind, plan_days, COALESCE(plan_tier, 'ULTRA') AS plan_tier,
+                           coins_amount, target_bg_id, stars_amount, status_tag, telegram_charge_id
                     FROM banka_stars_orders
                     WHERE order_uid = %s
                     FOR UPDATE;
@@ -3410,8 +3456,10 @@ def handle_successful_payment(message: types.Message) -> None:
                         summary_text = f"🎨 Фон «<b>{html.escape(str(bg_title))}</b>» добавлен в вашу коллекцию!"
                     else:
                         days = max(1, int(order["plan_days"] or 30))
-                        grant_timed_premium_in_tx(cur, buyer_uid, days, stars_amt)
-                        summary_text = f"👑 Статус <b>Premium на {days} дн.</b> активирован!"
+                        plan_tier = resolve_plan_tier(kind, order.get("plan_tier"))
+                        tier_lbl = "Plus" if plan_tier == "PLUS" else "Ultra"
+                        grant_timed_premium_in_tx(cur, buyer_uid, days, stars_amt, plan_tier=plan_tier)
+                        summary_text = f"👑 Статус <b>GDZai {tier_lbl} на {days} дн.</b> активирован!"
 
     if need_refund:
         try:
@@ -5019,8 +5067,14 @@ if (!ALREADY_PAID && !IS_SANDBOX) {{
                     by_kind_rows = cur.fetchall()
 
             kind_names = {
-                "PREMIUM_10": "Premium 10 дней",
-                "PREMIUM_30": "Premium 30 дней",
+                "PLUS_1M": "GDZai Plus (1 мес.)",
+                "PLUS_3M": "GDZai Plus (3 мес.)",
+                "PLUS_6M": "GDZai Plus (6 мес.)",
+                "ULTRA_1M": "GDZai Ultra (1 мес.)",
+                "ULTRA_3M": "GDZai Ultra (3 мес.)",
+                "ULTRA_6M": "GDZai Ultra (6 мес.)",
+                "PREMIUM_10": "Ultra / Premium (10 дн.)",
+                "PREMIUM_30": "Ultra / Premium (30 дн.)",
                 "COINS": "Монеты GDZai",
                 "BACKGROUND": "Фоны профиля",
             }
